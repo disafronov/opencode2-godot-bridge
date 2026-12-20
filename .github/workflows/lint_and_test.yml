@@ -1,5 +1,5 @@
 ---
-name: Test
+name: Lint and test
 
 "on":
   pull_request:
@@ -11,12 +11,32 @@ permissions:
   contents: read
 
 concurrency:
-  group: test-${{ github.event.pull_request.number || github.ref }}
+  group: lint-and-test-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run lint
+
   test:
     name: "Test (Node ${{ matrix.node-version }})"
+    needs: lint
     runs-on: ubuntu-latest
     strategy:
       matrix:
