@@ -6,10 +6,6 @@ name: Test
     branches:
       - main
       - rc
-  push:
-    branches:
-      - main
-      - rc
 
 permissions:
   contents: read
