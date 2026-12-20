@@ -270,7 +270,7 @@ function readLockOwner(path: string): LockOwner | undefined {
     const createdAt = Number.parseInt(lines[1] ?? "", 10)
     const editorPid = Number.parseInt(lines[2] ?? "", 10)
     if (Number.isInteger(pid) && Number.isInteger(createdAt)) {
-      return { pid, createdAt, editorPid: Number.isInteger(editorPid) ? editorPid : undefined }
+      return Number.isInteger(editorPid) ? { pid, createdAt, editorPid } : { pid, createdAt }
     }
   } catch {
     // The owner file lands right after the directory; a reader can win that race.
