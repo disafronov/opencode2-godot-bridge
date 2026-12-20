@@ -1,0 +1,26 @@
+{
+  "name": "@zimniy/opencode2-godot-bridge",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that keeps a headless Godot editor and its MCP bridge alive for a Location",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/disafronov/opencode2-godot-bridge.git"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "license": "Apache-2.0"
+}

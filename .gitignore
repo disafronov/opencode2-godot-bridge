@@ -1,0 +1,5 @@
+node_modules/
+
+# Editors and OS files
+.DS_Store
+*.swp
