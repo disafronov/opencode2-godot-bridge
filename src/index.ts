@@ -23,8 +23,8 @@
  *   startupTimeoutMs how long to wait for a starting editor (default 60000)
  */
 import { Plugin } from "@opencode/plugin"
-import { ensureEditor, stopEditor, type EnsureEditorOptions } from "./editor"
-import { editorPort, godotMcpServer } from "./mcp"
+import { ensureEditor, stopEditor, type EnsureEditorOptions } from "./editor.ts"
+import { editorPort, godotMcpServer } from "./mcp.ts"
 
 /** MCP tool names of the project's Godot server are namespaced "godot_*". */
 const GODOT_TOOL_PREFIX = "godot_"
