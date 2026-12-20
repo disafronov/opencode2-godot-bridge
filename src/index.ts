@@ -41,7 +41,7 @@ function readOptions(options: Record<string, unknown>): EnsureEditorOptions {
     typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
       ? rawTimeout
       : DEFAULT_STARTUP_TIMEOUT_MS
-  return { godotPath, startupTimeoutMs }
+  return { ...(godotPath === undefined ? {} : { godotPath }), startupTimeoutMs }
 }
 
 export default Plugin.define({
