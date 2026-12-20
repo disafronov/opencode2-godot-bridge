@@ -1,0 +1,729 @@
+/**
+ * Unit tests for the godot-editor plugin logic.
+ *
+ * Run with the built-in Node test runner (Node 22.18+ strips the types):
+ *
+ *   node --test test/editor.test.ts
+ *
+ * These tests touch no Godot editor: the start paths use stand-in executables
+ * and the liveness checks use a throwaway TCP server of this process.
+ */
+
+import assert from "node:assert/strict"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { test } from "node:test"
+
+import {
+  acquireLock,
+  breakStaleLock,
+  canonicalProjectPath,
+  ensureEditor,
+  isPidAlive,
+  lockPath,
+  lookupEntry,
+  portAccepts,
+  projectKey,
+  readRegistry,
+  registryPath,
+  stopEditor,
+} from "../src/editor.ts"
+
+/** Run a test body against a private registry root. */
+async function withTempRegistry(body: (registryRoot: string) => Promise<void>): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "godot-editor-test-"))
+  const previous = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = root
+  try {
+    await body(root)
+  } finally {
+    if (previous === undefined) {
+      delete process.env.XDG_DATA_HOME
+    } else {
+      process.env.XDG_DATA_HOME = previous
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+/** Write a projects.json with the given entries. */
+function writeRegistry(root: string, entries: Record<string, Record<string, unknown>>): void {
+  const directory = join(root, "godot-mcp-toolkit")
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, "projects.json"), JSON.stringify({ by_path: entries }, null, "\t"))
+}
+
+/** Write a projects.json with one entry for the given key. */
+function writeRegistryEntry(root: string, key: string, entry: Record<string, unknown>): void {
+  writeRegistry(root, { [key]: entry })
+}
+
+/** A pid that certainly belonged to a process that already exited. */
+function deadPid(): number {
+  const result = spawnSync(process.execPath, ["-e", "0"])
+  return result.pid ?? 999_999
+}
+
+/** Listen on a random loopback port; resolves with the port. */
+function listen(): Promise<{ port: number; close: () => Promise<void> }> {
+  return new Promise((resolve) => {
+    const server = createServer()
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address !== null ? address.port : 0
+      resolve({
+        port,
+        close: () => new Promise<void>((done) => server.close(() => done())),
+      })
+    })
+  })
+}
+
+test("canonicalProjectPath strips trailing slashes and normalizes separators", () => {
+  assert.equal(canonicalProjectPath("/srv/project/"), "/srv/project")
+  assert.equal(canonicalProjectPath("/srv/project///"), "/srv/project")
+  assert.equal(canonicalProjectPath("/srv/project"), "/srv/project")
+  // Backslashes are always converted; casing is only folded on win32/darwin.
+  assert.equal(canonicalProjectPath("C:\\Work\\Game\\"), process.platform === "win32" ? "c:/work/game" : "C:/Work/Game")
+})
+
+test("registryPath honors XDG_DATA_HOME", async () => {
+  await withTempRegistry(async (root) => {
+    assert.equal(registryPath(), join(root, "godot-mcp-toolkit", "projects.json"))
+  })
+})
+
+test("readRegistry reads entries and tolerates a missing or corrupt file", async () => {
+  await withTempRegistry(async (root) => {
+    assert.deepEqual(readRegistry(), { by_path: {} })
+    writeRegistryEntry(root, "/p", { pid: 1, port: 2 })
+    assert.deepEqual(lookupEntry("/p"), { pid: 1, port: 2 })
+    assert.equal(lookupEntry("/other"), undefined)
+    writeFileSync(registryPath(), "{not json")
+    assert.deepEqual(readRegistry(), { by_path: {} })
+  })
+})
+
+test("isPidAlive accepts this process and rejects a dead pid", () => {
+  assert.equal(isPidAlive(process.pid), true)
+  assert.equal(isPidAlive(deadPid()), false)
+  assert.equal(isPidAlive(undefined), false)
+  assert.equal(isPidAlive(0), false)
+  assert.equal(isPidAlive("123"), false)
+})
+
+test("portAccepts is true only for a listening port", async () => {
+  const server = await listen()
+  try {
+    assert.equal(await portAccepts(server.port), true)
+  } finally {
+    await server.close()
+  }
+  assert.equal(await portAccepts(server.port, 200), false)
+  assert.equal(await portAccepts(0), false)
+  assert.equal(await portAccepts(undefined), false)
+})
+
+test("acquireLock is exclusive and released locks can be retaken", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/locked-project"
+    const first = await acquireLock(key, 1000)
+    await assert.rejects(acquireLock(key, 200), /timed out .* editor-start lock/)
+    first.release()
+    const second = await acquireLock(key, 1000)
+    second.release()
+  })
+})
+
+test("acquireLock breaks a lock whose owner is dead", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/stale-project"
+    const path = lockPath(key)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now()}\n`)
+    const lock = await acquireLock(key, 1000)
+    lock.release()
+  })
+})
+
+test("acquireLock still honors its deadline when a live breaker blocks the takeover", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/blocked-takeover"
+    const path = lockPath(key)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    // A live contender holds the break claim: the stale lock cannot be taken
+    // over, and acquireLock must still time out instead of spinning.
+    writeFileSync(`${path}.breaker`, `${process.pid}\n`)
+    await assert.rejects(acquireLock(key, 150), /timed out .* editor-start lock/)
+  })
+})
+
+test("locks of different projects are independent", async () => {
+  await withTempRegistry(async () => {
+    // Per-worktree parallelism: different project keys never share a lock.
+    const first = await acquireLock("/srv/worktree-one", 1000)
+    const second = await acquireLock("/srv/worktree-two", 1000)
+    first.release()
+    second.release()
+  })
+})
+
+test("ensureEditor reuses a live registry entry without starting anything", async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    try {
+      const key = canonicalProjectPath("/srv/live-project")
+      const entry = { pid: process.pid, port: server.port, started_at: 1 }
+      writeRegistryEntry(root, key, entry)
+      const result = await ensureEditor("/srv/live-project", { startupTimeoutMs: 500 })
+      assert.deepEqual(result, entry)
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+test("ensureEditor fails explicitly when the Godot executable cannot start", async () => {
+  await withTempRegistry(async () => {
+    await assert.rejects(
+      ensureEditor("/srv/no-godot-project", { godotPath: "/nonexistent/godot", startupTimeoutMs: 1000 }),
+      /cannot start "\/nonexistent\/godot"/,
+    )
+    // The failed start must not leave the start lock behind.
+    const lock = await acquireLock("/srv/no-godot-project", 1000)
+    lock.release()
+  })
+})
+
+test("ensureEditor reports an editor that exits before registering", async () => {
+  await withTempRegistry(async () => {
+    // /bin/true stands in for a Godot that starts and exits immediately.
+    await assert.rejects(ensureEditor("/srv/exiting-project", { godotPath: "/bin/true", startupTimeoutMs: 5000 }), /exited early/)
+  })
+})
+
+/** Poll a condition until it holds; fails the test after a generous budget. */
+async function waitFor(condition: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for ${what}`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/** A stand-in Godot executable that logs every run and acts on a schedule. */
+interface FakeGodot {
+  command: string
+  /** Pids of the processes started so far. */
+  pids: () => number[]
+  /** Number of processes started so far. */
+  runs: () => number
+  /** Kill everything this stand-in started. */
+  stop: () => void
+}
+
+/**
+ * Build a stand-in `godot` that records each invocation. With registerAfterMs
+ * it publishes a registry entry (its own pid plus a listening port) after that
+ * delay; with exitAfterMs it exits after that delay; with holdMs it stays alive
+ * without ever registering (a permanently importing editor).
+ */
+function makeFakeGodot(options: { registerAfterMs?: number; exitAfterMs?: number; holdMs?: number } = {}): FakeGodot {
+  const root = mkdtempSync(join(tmpdir(), "godot-editor-fake-"))
+  const log = join(root, "runs.log")
+  writeFileSync(log, "")
+  const script = join(root, "fake-godot.mjs")
+  // Plain concatenation inside the generated script: no template literals, so
+  // this outer template stays readable.
+  writeFileSync(
+    script,
+    `import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
+import { join } from "node:path"
+
+appendFileSync(${JSON.stringify(log)}, process.pid + "\\n")
+const args = process.argv.slice(2)
+const pathIndex = args.indexOf("--path")
+const directory = pathIndex >= 0 ? args[pathIndex + 1] : ""
+const key = directory.replace(/\\\\/g, "/").replace(/\\/+$/, "")
+const registerAfter = ${options.registerAfterMs ?? -1}
+const exitAfter = ${options.exitAfterMs ?? -1}
+const holdFor = ${options.holdMs ?? -1}
+if (registerAfter >= 0) {
+  setTimeout(() => {
+    const server = createServer()
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const registryDir = join(process.env.XDG_DATA_HOME || "", "godot-mcp-toolkit")
+      mkdirSync(registryDir, { recursive: true })
+      writeFileSync(
+        join(registryDir, "projects.json"),
+        JSON.stringify({ by_path: { [key]: { pid: process.pid, port: address.port, started_at: Date.now() } } }),
+      )
+    })
+  }, registerAfter)
+}
+if (exitAfter >= 0) {
+  setTimeout(() => process.exit(0), exitAfter)
+}
+if (holdFor >= 0) {
+  // A pending timer keeps this stand-in alive without registering anything.
+  setTimeout(() => {}, holdFor)
+}
+`,
+  )
+  const command = join(root, "fake-godot")
+  writeFileSync(command, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, {
+    mode: 0o755,
+  })
+  const pids = (): number[] => {
+    const text = readFileSync(log, "utf8").trim()
+    return text === "" ? [] : text.split("\n").map(Number)
+  }
+  return {
+    command,
+    pids,
+    runs: () => pids().length,
+    stop: () => {
+      for (const pid of pids()) {
+        try {
+          process.kill(pid, "SIGKILL")
+        } catch {
+          // Already gone.
+        }
+      }
+    },
+  }
+}
+
+test("a startup timeout keeps the start lock while the spawned editor still runs", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async () => {
+    // Registers late: the first call times out long before the entry lands.
+    const fake = makeFakeGodot({ registerAfterMs: 800 })
+    try {
+      await assert.rejects(
+        ensureEditor("/srv/slow-import", { godotPath: fake.command, startupTimeoutMs: 150, pollIntervalMs: 20 }),
+        /did not become reachable/,
+      )
+      await waitFor(() => fake.runs() === 1, "the first editor start")
+      // The lock is still held by the timed-out start, so this call waits for
+      // the same editor instead of spawning a second one for the project.
+      const entry = await ensureEditor("/srv/slow-import", {
+        godotPath: fake.command,
+        startupTimeoutMs: 5000,
+        pollIntervalMs: 20,
+      })
+      assert.equal(typeof entry.pid, "number")
+      assert.equal(fake.runs(), 1, "one project must never run two editors")
+    } finally {
+      fake.stop()
+    }
+  })
+})
+
+test("the start lock is released when a timed-out editor exits without registering", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async () => {
+    const fake = makeFakeGodot({ exitAfterMs: 400 })
+    try {
+      await assert.rejects(
+        ensureEditor("/srv/abandoned-import", { godotPath: fake.command, startupTimeoutMs: 100, pollIntervalMs: 20 }),
+        /did not become reachable/,
+      )
+      // The pending editor exits, its watcher releases the lock, and a retry is
+      // allowed to start a new editor instead of timing out on a dead lock.
+      await assert.rejects(
+        ensureEditor("/srv/abandoned-import", { godotPath: fake.command, startupTimeoutMs: 150, pollIntervalMs: 20 }),
+        /did not become reachable/,
+      )
+      // The stand-in logs its pid asynchronously right after exec.
+      await waitFor(() => fake.runs() === 2, "the second editor start")
+    } finally {
+      fake.stop()
+    }
+  })
+})
+
+test("breakStaleLock removes a lock whose owner is dead", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/genuinely-stale")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    assert.equal(breakStaleLock(path), true)
+    assert.equal(existsSync(path), false)
+  })
+})
+
+test("breakStaleLock keeps a fresh lock another contender just acquired", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/taken-over")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    // The interleaving under test: before this contender's rename runs, another
+    // contender breaks the stale lock and creates its own.
+    rmSync(path, { recursive: true, force: true })
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${process.pid}\n${Date.now()}\n`)
+
+    assert.equal(breakStaleLock(path), false)
+    assert.equal(existsSync(path), true, "a lock that is not stale must never be removed")
+    assert.equal(readFileSync(join(path, "owner"), "utf8").split("\n")[0], String(process.pid))
+  })
+})
+
+test("breakStaleLock keeps a lock created but not yet owned", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/mid-acquisition")
+    // Another contender is between mkdir and its owner write.
+    mkdirSync(path, { recursive: true })
+    assert.equal(breakStaleLock(path), false)
+    assert.equal(existsSync(path), true)
+    // The abandoned break claim must not block the real owner.
+    assert.equal(existsSync(`${path}.breaker`), false)
+  })
+})
+
+test("breakStaleLock breaks an ownerless lock once it exceeds the stale age", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/paused-acquisition")
+    mkdirSync(path, { recursive: true })
+    // A holder paused between mkdir and its owner write: only age can tell it
+    // from a crashed one.
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(path, old, old)
+    assert.equal(breakStaleLock(path), true)
+    assert.equal(existsSync(path), false)
+  })
+})
+
+test("breakStaleLock never moves a lock acquired by another contender", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/three-contenders")
+    // A and C have both read this stale lock before either acts on it.
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    // B wins the race: it breaks the stale lock and creates its own.
+    assert.equal(breakStaleLock(path), true)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${process.pid}\n${Date.now()}\n`)
+    // A and C now act on their stale read: neither may move B's fresh lock,
+    // and no tombstone may strand it.
+    assert.equal(breakStaleLock(path), false)
+    assert.equal(breakStaleLock(path), false)
+    assert.equal(existsSync(path), true)
+    assert.equal(readFileSync(join(path, "owner"), "utf8").split("\n")[0], String(process.pid))
+    assert.deepEqual(
+      readdirSync(dirname(path)).filter((name) => name.includes(".stale.")),
+      [],
+      "a fresh lock is never renamed into a tombstone",
+    )
+  })
+})
+
+test("breakStaleLock waits for a live contender that claimed the break", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/breaker-held")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    // Another contender is already deciding: its claim is live.
+    writeFileSync(`${path}.breaker`, `${process.pid}\n`)
+    assert.equal(breakStaleLock(path), false)
+    assert.equal(existsSync(path), true)
+    // The contender's unique claim source is cleaned up on every path.
+    assert.deepEqual(readdirSync(dirname(path)).filter((name) => name.includes(".breaker.")), [])
+  })
+})
+
+test("an empty break claim is abandoned, never a live claim", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/empty-claim")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    // A live claim is published atomically with its content, so an empty file
+    // can only be a leftover and is taken over.
+    writeFileSync(`${path}.breaker`, "")
+    assert.equal(breakStaleLock(path), true)
+    assert.equal(existsSync(path), false)
+    assert.equal(existsSync(`${path}.breaker`), false)
+  })
+})
+
+test("breakStaleLock takes over a break claim whose contender died", async () => {
+  await withTempRegistry(async () => {
+    const path = lockPath("/srv/breaker-dead")
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now() - 120_000}\n`)
+    writeFileSync(`${path}.breaker`, `${deadPid()}\n`)
+    assert.equal(breakStaleLock(path), true)
+    assert.equal(existsSync(path), false)
+  })
+})
+
+test("a lock whose starter died but whose editor still runs is not stale", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/orphaned-start"
+    const path = lockPath(key)
+    mkdirSync(path, { recursive: true })
+    // The plugin process is gone; the detached editor it spawned is not.
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now()}\n${process.pid}\n`)
+    assert.equal(breakStaleLock(path), false)
+    await assert.rejects(acquireLock(key, 150), /timed out .* editor-start lock/)
+    assert.equal(existsSync(path), true)
+  })
+})
+
+test("ensureEditor waits for the editor of an orphaned start instead of spawning a second", async () => {
+  await withTempRegistry(async () => {
+    const project = "/srv/orphaned-project"
+    const path = lockPath(projectKey(project))
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now()}\n${process.pid}\n`)
+    const fake = makeFakeGodot({ holdMs: 5000 })
+    try {
+      await assert.rejects(
+        ensureEditor(project, { godotPath: fake.command, startupTimeoutMs: 150, pollIntervalMs: 20 }),
+        /did not become reachable/,
+      )
+      assert.equal(fake.runs(), 0, "the still-importing editor must be reused, not duplicated")
+    } finally {
+      fake.stop()
+    }
+  })
+})
+
+test("a lock records the editor it spawned and never annotates a replaced lock", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/recorded-editor"
+    const handle = await acquireLock(key, 1000)
+    const path = lockPath(key)
+    handle.recordEditor(12345)
+    assert.deepEqual(readFileSync(join(path, "owner"), "utf8").trim().split("\n").slice(2), ["12345"])
+    // A takeover replaced the lock: the old handle must not write into it.
+    rmSync(path, { recursive: true, force: true })
+    mkdirSync(path)
+    writeFileSync(join(path, "owner"), `${deadPid()}\n${Date.now()}\n`)
+    handle.recordEditor(54321)
+    assert.equal(readFileSync(join(path, "owner"), "utf8").trim().split("\n").length, 2)
+    handle.release()
+    rmSync(path, { recursive: true, force: true })
+  })
+})
+
+/** Wait for a child process to exit; kill it and fail after timeoutMs. */
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      reject(new Error("the child process did not exit"))
+    }, timeoutMs)
+    child.once("exit", (code) => {
+      clearTimeout(timer)
+      resolve(code)
+    })
+  })
+}
+
+test(
+  "the start watcher does not keep its process alive and the lock outlives it",
+  { skip: process.platform === "win32" },
+  async () => {
+    await withTempRegistry(async (root) => {
+      const project = mkdtempSync(join(tmpdir(), "godot-editor-project-"))
+      // Never registers and keeps running: only an unref'd watcher timer lets
+      // the plugin process exit while this stand-in still imports.
+      const fake = makeFakeGodot({ holdMs: 30_000 })
+      const script = join(root, "watcher-exit.mjs")
+      writeFileSync(
+        script,
+        `import { ensureEditor } from ${JSON.stringify(join(import.meta.dirname, "..", "src", "editor.ts"))}
+try {
+  await ensureEditor(${JSON.stringify(project)}, { godotPath: ${JSON.stringify(fake.command)}, startupTimeoutMs: 120, pollIntervalMs: 10 })
+} catch {
+  // Expected: the stand-in editor never registers.
+}
+`,
+      )
+      try {
+        const child = spawn(process.execPath, [script], {
+          env: { ...process.env, XDG_DATA_HOME: root },
+          stdio: "ignore",
+        })
+        assert.equal(await waitForExit(child, 5000), 0, "the watcher must not hold the process open")
+        await waitFor(() => fake.runs() === 1, "the stand-in editor start")
+
+        // The lock survives the process that took it: its owner record names
+        // the still-running editor, so the next session waits instead of
+        // starting a second one.
+        const path = lockPath(projectKey(project))
+        const owner = readFileSync(join(path, "owner"), "utf8").trim().split("\n")
+        assert.equal(Number(owner[0]), child.pid)
+        assert.equal(owner[2], String(fake.pids()[0]))
+        await assert.rejects(
+          ensureEditor(project, { godotPath: fake.command, startupTimeoutMs: 150, pollIntervalMs: 20 }),
+          /did not become reachable/,
+        )
+        assert.equal(fake.runs(), 1, "an editor that outlived its starter is never duplicated")
+      } finally {
+        fake.stop()
+        rmSync(project, { recursive: true, force: true })
+      }
+    })
+  },
+)
+
+test("release never removes a lock it cannot prove is its own", async () => {
+  await withTempRegistry(async () => {
+    const key = "/srv/released-twice"
+    const handle = await acquireLock(key, 1000)
+    const path = lockPath(key)
+    // A takeover replaced the lock directory; the owner file is not written yet.
+    rmSync(path, { recursive: true, force: true })
+    mkdirSync(path)
+    handle.release()
+    assert.equal(existsSync(path), true, "an unowned fresh lock belongs to someone else")
+    rmSync(path, { recursive: true, force: true })
+  })
+})
+
+test("projectKey resolves symlinks like the toolkit's globalize_path", { skip: process.platform === "win32" }, () => {
+  const real = mkdtempSync(join(tmpdir(), "godot-editor-real-"))
+  const link = `${real}-link`
+  symlinkSync(real, link)
+  try {
+    assert.equal(projectKey(link), canonicalProjectPath(real))
+    assert.equal(projectKey(`${link}/`), canonicalProjectPath(real))
+  } finally {
+    rmSync(link, { force: true })
+    rmSync(real, { recursive: true, force: true })
+  }
+})
+
+test("ensureEditor finds the registry entry of a symlinked project directory", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const real = mkdtempSync(join(tmpdir(), "godot-editor-real-"))
+    const link = `${real}-link`
+    symlinkSync(real, link)
+    const server = await listen()
+    try {
+      const entry = { pid: process.pid, port: server.port, started_at: 1 }
+      writeRegistryEntry(root, canonicalProjectPath(real), entry)
+      const result = await ensureEditor(link, { godotPath: "/nonexistent/godot", startupTimeoutMs: 500 })
+      assert.deepEqual(result, entry)
+    } finally {
+      await server.close()
+      rmSync(link, { force: true })
+      rmSync(real, { recursive: true, force: true })
+    }
+  })
+})
+
+/** Spawn a stand-in editor process that stays alive until signalled. */
+function spawnStandIn(script = "setInterval(() => {}, 1000)"): ChildProcess {
+  return spawn(process.execPath, ["-e", script], { stdio: "ignore" })
+}
+
+/** Kill a stand-in, tolerating one that already exited. */
+function killStandIn(child: ChildProcess): void {
+  try {
+    child.kill("SIGKILL")
+  } catch {
+    // Already gone.
+  }
+}
+
+test("stopEditor stops a live entry and drops its registry record", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    // The port is what makes the entry live; the stand-in only supplies the
+    // pid that must be signalled.
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const key = canonicalProjectPath("/srv/stop-live")
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      await stopEditor("/srv/stop-live", { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => editor.signalCode !== null, "the stand-in editor to exit")
+      assert.equal(editor.signalCode, "SIGTERM")
+      assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("stopEditor leaves a dead entry alone and shrugs off a missing one", async () => {
+  await withTempRegistry(async (root) => {
+    const key = canonicalProjectPath("/srv/stop-dead")
+    const entry = { pid: deadPid(), port: 65000, started_at: 1 }
+    writeRegistryEntry(root, key, entry)
+    await stopEditor("/srv/stop-dead", { graceMs: 100, pollIntervalMs: 10 })
+    assert.deepEqual(lookupEntry(key), entry, "a dead entry is not this call's business")
+    // No registry file at all: also a no-op, not a throw.
+    await stopEditor("/srv/never-started")
+  })
+})
+
+test("stopEditor never touches another project's entry", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const target = spawnStandIn()
+    const other = spawnStandIn()
+    try {
+      const targetKey = canonicalProjectPath("/srv/stop-target")
+      const otherKey = canonicalProjectPath("/srv/stop-other")
+      // Both entries are live on the same port: only the project key may
+      // decide which pid is stopped.
+      writeRegistry(root, {
+        [targetKey]: { pid: target.pid, port: server.port, started_at: 1 },
+        [otherKey]: { pid: other.pid, port: server.port, started_at: 2 },
+      })
+      await stopEditor("/srv/stop-target", { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => target.signalCode !== null, "the target editor to exit")
+      assert.equal(isPidAlive(other.pid), true, "another project's editor must keep running")
+      assert.deepEqual(lookupEntry(otherKey), { pid: other.pid, port: server.port, started_at: 2 })
+      assert.equal(lookupEntry(targetKey), undefined)
+    } finally {
+      await server.close()
+      killStandIn(target)
+      killStandIn(other)
+    }
+  })
+})
+
+test("stopEditor kills an editor that ignores SIGTERM", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const marker = join(root, "stubborn-ready")
+    // The marker proves the handler is installed before the signal arrives.
+    const editor = spawnStandIn(
+      `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""); setInterval(() => {}, 1000)`,
+    )
+    try {
+      const key = canonicalProjectPath("/srv/stop-stubborn")
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      await waitFor(() => existsSync(marker), "the stubborn stand-in to install its handler")
+      await stopEditor("/srv/stop-stubborn", { graceMs: 200, pollIntervalMs: 10 })
+      await waitFor(() => editor.signalCode !== null, "the stubborn editor to be killed")
+      assert.equal(editor.signalCode, "SIGKILL")
+      assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
