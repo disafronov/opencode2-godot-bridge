@@ -53,8 +53,10 @@ export default Plugin.define({
 
     // Claim the project's shared editor before ensuring it: the editor is
     // machine-wide, so another Location may be using the same one, and the
-    // cleanup below may only stop it when this was the last live claim.
-    const lease = await acquireEditorLease(directory)
+    // cleanup below may only stop it when this was the last live claim. The
+    // claim waits for the start lock up to the startup budget; if it cannot be
+    // made, setup fails instead of using the editor unprotected.
+    const lease = await acquireEditorLease(directory, options.startupTimeoutMs)
     try {
       // The port the bridge must dial, kept in sync with the live editor. Every
       // ensure refreshes it and re-applies the registration when it changed (the
@@ -91,22 +93,16 @@ export default Plugin.define({
 
       // Runs when the plugin unloads, which happens on Location eviction or
       // reload: the MCP registration must not outlive it, and the shared editor
-      // is stopped only when no other live instance still claims it. Without a
-      // claim the editor is deliberately left running - it may belong to
-      // another Location.
+      // is stopped only when no other live instance still claims it.
       return async () => {
-        if (lease) {
-          await lease.release()
-        }
+        await lease.release()
         await mcpRegistration.dispose()
       }
     } catch (error) {
       // A setup that fails leaves no cleanup behind: drop the claim now so an
       // editor shared with another instance is not kept alive by an instance
       // that never started.
-      if (lease) {
-        await lease.release()
-      }
+      await lease.release()
       throw error
     }
   },

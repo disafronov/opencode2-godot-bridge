@@ -67,8 +67,8 @@ const ENTRY_DIR_NAME = "entries"
 const LEASE_ROOT_NAME = "editor-uses"
 /** Suffix of one plugin instance's lease file. */
 const LEASE_SUFFIX = ".lease"
-/** How long a lease operation waits for the start lock (covers one stop). */
-const DEFAULT_LEASE_LOCK_WAIT_MS = 15_000
+/** How long a release waits for the start lock (covers one stop) before leaving the editor. */
+const DEFAULT_RELEASE_LOCK_WAIT_MS = 15_000
 /** File inside the lock directory that names the holder. */
 const LOCK_OWNER_FILE = "owner"
 /**
@@ -1089,16 +1089,21 @@ export function leaseDir(key: string): string {
 
 /**
  * Number of live claims on a project's editor, deleting the lease files of
- * processes that no longer exist. A pid recycled by an unrelated process is
+ * processes that no longer exist.
+ *
+ * Returns undefined when the lease directory or a lease file cannot be read:
+ * an unreadable claim may belong to a live instance, so it is not proof that
+ * nobody uses the editor. A missing directory, or a file released between the
+ * listing and the read, is no claim. A pid recycled by an unrelated process is
  * indistinguishable from a live instance - the same heuristic the rest of the
  * lifecycle uses - so it may keep an editor alive, never kill one.
  */
-function liveLeaseCount(dir: string): number {
+function liveLeaseCount(dir: string): number | undefined {
   let names: string[]
   try {
     names = readdirSync(dir)
-  } catch {
-    return 0
+  } catch (error) {
+    return (error as { code?: string }).code === "ENOENT" ? 0 : undefined
   }
   let live = 0
   for (const name of names) {
@@ -1106,11 +1111,16 @@ function liveLeaseCount(dir: string): number {
       continue
     }
     const path = join(dir, name)
-    let pid: number | undefined
+    let pid: number
     try {
       pid = Number.parseInt(readFileSync(path, "utf8").split("\n")[0] ?? "", 10)
-    } catch {
-      continue
+    } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT") {
+        // Released between the listing and the read.
+        continue
+      }
+      // Unreadable: it may still be a live claim, so the count is unknown.
+      return undefined
     }
     if (isPidAlive(pid)) {
       live += 1
@@ -1133,29 +1143,36 @@ function liveLeaseCount(dir: string): number {
  * this claim exists - and the caller's next ensureEditor starts a fresh one.
  * Callers must claim before ensuring the editor.
  *
- * Best effort: returns undefined when the claim cannot be written (an
- * unwritable registry) or the start lock stays held. Without a claim the
- * cleanup leaves the editor running, which is the safe direction for a shared
- * resource.
+ * The wait for the lock is bounded by startupTimeoutMs: a start or a stop
+ * legitimately holds it for the startup budget. If the claim still cannot be
+ * written, this throws: without a claim another instance's release could stop
+ * the editor under this one, so the caller must not use the editor instead.
  */
-export async function acquireEditorLease(directory: string): Promise<EditorLease | undefined> {
+export async function acquireEditorLease(
+  directory: string,
+  startupTimeoutMs: number = DEFAULT_STARTUP_TIMEOUT_MS,
+): Promise<EditorLease> {
   const key = projectKey(directory)
   const dir = leaseDir(key)
   const path = join(dir, `${process.pid}-${randomUUID()}${LEASE_SUFFIX}`)
-  let lock: LockHandle | undefined
-  try {
-    lock = await acquireLock(key, DEFAULT_LEASE_LOCK_WAIT_MS)
-  } catch {
-    // Proceed uncoordinated: the claim still keeps other releases from stopping
-    // the editor, only the acquire/release interleaving is not serialised.
-  }
+  // Never claim uncoordinated: the lock holder may be a release that already
+  // counted zero claims and is stopping the editor right now.
+  const lock = await acquireLock(key, startupTimeoutMs)
   try {
     mkdirSync(dir, { recursive: true })
     writeFileSync(path, `${process.pid}\n`)
-  } catch {
-    return undefined
+  } catch (error) {
+    // A claim that cannot be written must not degrade into unprotected use.
+    try {
+      rmSync(path, { force: true })
+    } catch {
+      // A leftover claim only keeps the editor alive.
+    }
+    throw new Error(
+      `[godot-editor] cannot claim the shared editor for ${key}: ${error instanceof Error ? error.message : String(error)}`,
+    )
   } finally {
-    lock?.release()
+    lock.release()
   }
   let released = false
   return {
@@ -1185,12 +1202,14 @@ async function stopWhenUnused(directory: string): Promise<void> {
   const key = projectKey(directory)
   let lock: LockHandle
   try {
-    lock = await acquireLock(key, DEFAULT_LEASE_LOCK_WAIT_MS)
+    lock = await acquireLock(key, DEFAULT_RELEASE_LOCK_WAIT_MS)
   } catch {
     return
   }
   try {
-    if (liveLeaseCount(leaseDir(key)) > 0) {
+    const live = liveLeaseCount(leaseDir(key))
+    if (live === undefined || live > 0) {
+      // Unknown is not unused: an unreadable claim may belong to a live user.
       return
     }
     await stopEditor(directory)

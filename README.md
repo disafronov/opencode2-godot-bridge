@@ -149,6 +149,10 @@ tradeoffs:
   lock diagnostics.
 - The lock serialises starts on this machine only; it is not a distributed
   lock.
+- A shared-editor claim waits for the lock up to the startup budget. A lock
+  held longer (for example by a watcher on a permanently importing editor)
+  fails the plugin setup instead of letting it use an editor another instance
+  may stop.
 
 ## Options
 
@@ -210,11 +214,14 @@ either seen by the last release or made after the editor was stopped (the next
 is collected on the next release; as everywhere else, a recycled pid can keep
 an editor alive, but can never get one killed.
 
-The editor is stopped when the last live lease is released. If a lease cannot
-be written (unwritable registry, start lock stuck), the instance leaves the
-editor running on unload: leaking one editor is the safe direction for a
-resource another Location may be using. The MCP registration is not shared -
-it belongs to the instance and is always disposed on unload.
+The editor is stopped when the last live lease is released. A claim waits for
+the start lock up to the startup budget (a start or a stop legitimately holds
+it that long); if it still cannot be written, the plugin setup fails instead of
+using the editor unprotected. An unreadable lease directory or lease file is
+treated as "possibly in use": the editor is never stopped on unknown state,
+because leaking one editor is the safe direction for a resource another
+Location may be using. The MCP registration is not shared - it belongs to the
+instance and is always disposed on unload.
 
 ## Stopping the editor
 
