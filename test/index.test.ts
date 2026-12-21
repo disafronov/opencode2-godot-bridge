@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 
-import { projectKey } from "../src/editor.ts"
+import { acquireLock, projectKey } from "../src/editor.ts"
 import plugin from "../src/index.ts"
 
 /** Listen on a random loopback port; resolves with the port. */
@@ -149,6 +149,61 @@ test("a failed MCP reload is retried on the next godot tool call", async () => {
   } finally {
     await first.close()
     await second.close()
+    killStandIn(editorProcess)
+    if (previous === undefined) {
+      delete process.env.XDG_DATA_HOME
+    } else {
+      process.env.XDG_DATA_HOME = previous
+    }
+    rmSync(dataHome, { recursive: true, force: true })
+    rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test("setup fails closed while the editor start lock is held", async () => {
+  const dataHome = mkdtempSync(join(tmpdir(), "godot-editor-index-"))
+  const previous = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = dataHome
+  const project = mkdtempSync(join(tmpdir(), "godot-editor-project-"))
+  const editorProcess = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })
+  const server = await listen()
+  try {
+    writeRegistry(project, editorProcess.pid as number, server.port)
+    const held = await acquireLock(projectKey(project), 1000)
+    try {
+      let transformed = false
+      let hooked = false
+      const ctx = {
+        location: { directory: project },
+        // A short startup budget bounds the lease's wait for the start lock.
+        options: { startupTimeoutMs: 50 },
+        mcp: {
+          transform: async () => {
+            transformed = true
+            return { dispose: async () => {} }
+          },
+          reload: async () => {},
+        },
+        tool: {
+          hook: async () => {
+            hooked = true
+          },
+        },
+      }
+      // Another instance may be stopping the editor: without a claim this one
+      // could lose the editor mid-use, so the setup fails instead.
+      await assert.rejects(
+        async () => plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]),
+        /editor-start lock/,
+      )
+      assert.equal(transformed, false, "no registration is made without a claim")
+      assert.equal(hooked, false, "no tool hook is installed without a claim")
+      assert.equal(editorProcess.signalCode, null, "the editor is never touched")
+    } finally {
+      held.release()
+    }
+  } finally {
+    await server.close()
     killStandIn(editorProcess)
     if (previous === undefined) {
       delete process.env.XDG_DATA_HOME

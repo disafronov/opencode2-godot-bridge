@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -1011,6 +1012,73 @@ test("releasing a lease twice is a no-op", { skip: process.platform === "win32" 
       await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
       // A second release must not throw or act again.
       await lease.release()
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("a lease claim never writes behind a start lock holder", async () => {
+  await withTempRegistry(async () => {
+    const project = "/srv/claim-race"
+    const key = canonicalProjectPath(project)
+    const held = await acquireLock(key, 1000)
+    try {
+      // The holder may be a release that already counted zero claims and is
+      // stopping the editor: a claim written behind its back would let the
+      // editor be killed under this instance. The claim must wait and fail
+      // closed instead of proceeding unprotected.
+      await assert.rejects(acquireEditorLease(project, 100), /editor-start lock/)
+      assert.equal(existsSync(leaseDir(key)), false, "no claim was written without the lock")
+    } finally {
+      held.release()
+    }
+    // Once the lock is free the claim succeeds.
+    const lease = await acquireEditorLease(project, 1000)
+    await lease.release()
+  })
+})
+
+test("an unreadable lease entry keeps the editor alive", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/unreadable-lease"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lease = await acquireEditorLease(project)
+      // A foreign claim that cannot be read (a directory: EISDIR on every
+      // platform). It may belong to a live instance.
+      mkdirSync(join(leaseDir(key), "foreign.lease"), { recursive: true })
+      await lease.release()
+      assert.equal(isPidAlive(editor.pid), true, "unknown lease state never stops the editor")
+      assert.notEqual(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("an unreadable lease directory keeps the editor alive", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/unreadable-lease-dir"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lease = await acquireEditorLease(project)
+      // Enumerating the claims now fails with ENOTDIR, which is not proof that
+      // nobody uses the editor.
+      const dir = leaseDir(key)
+      renameSync(dir, `${dir}.moved`)
+      writeFileSync(dir, "not a directory")
+      await lease.release()
+      assert.equal(isPidAlive(editor.pid), true, "unknown lease state never stops the editor")
+      assert.notEqual(lookupEntry(key), undefined)
     } finally {
       await server.close()
       killStandIn(editor)
