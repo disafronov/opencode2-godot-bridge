@@ -1,6 +1,6 @@
 {
   "name": "@zimniy/opencode2-godot-bridge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "OpenCode plugin that keeps a headless Godot editor and its MCP bridge alive for a Location",
   "type": "module",
   "exports": {
