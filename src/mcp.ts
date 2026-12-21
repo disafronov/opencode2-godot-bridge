@@ -38,3 +38,67 @@ export function godotMcpServer(port: number | undefined) {
     },
   }
 }
+
+/**
+ * Tracks the editor port the MCP registration must dial.
+ *
+ * `current()` is what the registration transform reads when it is replayed;
+ * `applied` is the port the last successful apply committed. A failed apply
+ * leaves `applied` behind, so the next sync retries even when the observed port
+ * did not change - the registration still holds the old port. Applies are
+ * serialised, and a sync queued behind another one reads the latest observed
+ * port, so concurrent hooks coalesce into one reload instead of racing.
+ */
+export interface PortSync {
+  /** Record an observed port without applying it (used for the initial registration). */
+  observe(port: number | undefined): void
+  /** Mark the observed port as applied (the registration was just created with it). */
+  markApplied(): void
+  /** The port the registration transform reads right now. */
+  current(): number | undefined
+  /**
+   * Apply the observed port. Resolves true when an apply ran and succeeded,
+   * false when the port was already applied. Rejects when the apply fails.
+   */
+  sync(port: number | undefined): Promise<boolean>
+}
+
+export function createPortSync(apply: () => Promise<void>): PortSync {
+  /** What the transform reads: the latest observed (possibly unapplied) port. */
+  let port: number | undefined
+  /** The port the last successful apply committed. */
+  let applied: number | undefined
+  /** The latest observation; a queued apply reads it instead of its own argument. */
+  let desired: number | undefined
+  /** Tail of the apply chain: one reload at a time, failures do not break it. */
+  let queue: Promise<unknown> = Promise.resolve()
+
+  const run = async (): Promise<boolean> => {
+    port = desired
+    if (port === applied) {
+      return false
+    }
+    await apply()
+    applied = port
+    return true
+  }
+
+  return {
+    observe(next) {
+      port = next
+      desired = next
+    },
+    markApplied() {
+      applied = port
+    },
+    current() {
+      return port
+    },
+    sync(next) {
+      desired = next
+      const result = queue.then(run, run)
+      queue = result.catch(() => undefined)
+      return result
+    },
+  }
+}

@@ -28,18 +28,23 @@ import { dirname, join } from "node:path"
 import { test } from "node:test"
 
 import {
+  acquireEditorLease,
   acquireLock,
   breakStaleLock,
   canonicalProjectPath,
   ensureEditor,
+  entryFilePath,
   isPidAlive,
+  leaseDir,
   lockPath,
   lookupEntry,
   portAccepts,
   projectKey,
   readRegistry,
   registryPath,
+  signalPid,
   stopEditor,
+  waitForPidExit,
 } from "../src/editor.ts"
 
 /** Run a test body against a private registry root. */
@@ -90,6 +95,14 @@ function listen(): Promise<{ port: number; close: () => Promise<void> }> {
       })
     })
   })
+}
+
+/** A loopback port that nothing listens on (bound once, then closed). */
+async function closedPort(): Promise<number> {
+  const server = await listen()
+  const port = server.port
+  await server.close()
+  return port
 }
 
 test("canonicalProjectPath strips trailing slashes and normalizes separators", () => {
@@ -721,6 +734,283 @@ test("stopEditor kills an editor that ignores SIGTERM", { skip: process.platform
       await waitFor(() => editor.signalCode !== null, "the stubborn editor to be killed")
       assert.equal(editor.signalCode, "SIGKILL")
       assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("signalPid reports whether the signal was delivered", { skip: process.platform === "win32" }, async () => {
+  const standIn = spawnStandIn()
+  try {
+    assert.equal(signalPid(standIn.pid as number, "SIGTERM"), true)
+    await waitFor(() => standIn.signalCode !== null, "the stand-in to exit")
+  } finally {
+    killStandIn(standIn)
+  }
+  assert.equal(signalPid(deadPid(), "SIGTERM"), false)
+})
+
+test("waitForPidExit honors its deadline for a process that stays alive", async () => {
+  const started = Date.now()
+  assert.equal(await waitForPidExit(process.pid, 100, 10), false)
+  const elapsed = Date.now() - started
+  assert.ok(elapsed >= 100, `returned after ${elapsed} ms`)
+  assert.ok(elapsed < 2000, `returned after ${elapsed} ms`)
+})
+
+test("stopEditor stops a verified editor that has not opened its port yet", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const editor = spawnStandIn()
+    try {
+      const key = canonicalProjectPath("/srv/stop-importing")
+      // A live pid with a closed port: the process started for this project, so
+      // the entry is not a recycled pid and the editor is still importing.
+      writeRegistryEntry(root, key, { pid: editor.pid, port: await closedPort(), started_at: Math.floor(Date.now() / 1000) })
+      // The write-side entry file is the toolkit's source of truth for the row.
+      const entryFile = entryFilePath(key)
+      mkdirSync(dirname(entryFile), { recursive: true })
+      writeFileSync(entryFile, JSON.stringify({ pid: editor.pid, port: 65000 }))
+      await stopEditor("/srv/stop-importing", { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => editor.signalCode !== null, "the importing editor to exit")
+      assert.equal(editor.signalCode, "SIGTERM")
+      assert.equal(lookupEntry(key), undefined)
+      assert.equal(existsSync(entryFile), false, "the dead editor's entry file is removed")
+    } finally {
+      killStandIn(editor)
+    }
+  })
+})
+
+test("stopEditor leaves a recycled pid alone and drops its stale record", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const unrelated = spawnStandIn()
+    try {
+      const key = canonicalProjectPath("/srv/stop-recycled")
+      // The entry predates the process that now owns the pid.
+      writeRegistryEntry(root, key, {
+        pid: unrelated.pid,
+        port: await closedPort(),
+        started_at: Math.floor(Date.now() / 1000) - 3600,
+      })
+      await stopEditor("/srv/stop-recycled", { graceMs: 100, pollIntervalMs: 10 })
+      assert.equal(isPidAlive(unrelated.pid), true, "a recycled pid is never signalled")
+      assert.equal(lookupEntry(key), undefined, "the stale record is dropped")
+    } finally {
+      killStandIn(unrelated)
+    }
+  })
+})
+
+/** Whether /proc reports the process as an unreaped zombie. */
+function isZombie(pid: number): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.startsWith("Z") ?? false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Spawn an unreaped zombie: a parent process blocks its event loop after
+ * spawning a child, so the exited child is never reaped for the test duration.
+ * Linux only - the check reads /proc.
+ */
+async function spawnZombie(): Promise<{ pid: number; stop: () => void }> {
+  const root = mkdtempSync(join(tmpdir(), "godot-editor-zombie-"))
+  const script = join(root, "zombie-parent.mjs")
+  writeFileSync(
+    script,
+    `import { spawn } from "node:child_process"
+const child = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" })
+console.log(child.pid)
+const end = Date.now() + 60000
+while (Date.now() < end) {}
+`,
+  )
+  const parent = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore"] })
+  const pid = await new Promise<number>((resolve, reject) => {
+    let text = ""
+    parent.stdout?.on("data", (chunk) => {
+      text += String(chunk)
+      const line = text.split("\n")[0]
+      if (line) {
+        resolve(Number(line))
+      }
+    })
+    parent.once("error", reject)
+  })
+  await waitFor(() => isZombie(pid), "the unreaped child")
+  return {
+    pid,
+    stop: () => {
+      parent.kill("SIGKILL")
+    },
+  }
+}
+
+test("stopEditor bounds the wait after SIGKILL and keeps a live entry", { skip: process.platform !== "linux" }, async () => {
+  await withTempRegistry(async (root) => {
+    const zombie = await spawnZombie()
+    try {
+      const key = canonicalProjectPath("/srv/stop-zombie")
+      const entry = { pid: zombie.pid, port: await closedPort(), started_at: Math.floor(Date.now() / 1000) }
+      writeRegistryEntry(root, key, entry)
+      const started = Date.now()
+      await stopEditor("/srv/stop-zombie", { graceMs: 500, killWaitMs: 50, pollIntervalMs: 10 })
+      const elapsed = Date.now() - started
+      // SIGKILL cannot reap an unreaped zombie: the entry of a still-live pid
+      // must stay, and the wait after SIGKILL is bounded, not another grace.
+      assert.equal(isPidAlive(zombie.pid), true)
+      assert.deepEqual(lookupEntry(key), entry)
+      assert.ok(elapsed < 900, `cleanup waited ${elapsed} ms`)
+    } finally {
+      zombie.stop()
+    }
+  })
+})
+
+test("cleanup waits for the toolkit registry lock and keeps concurrent updates", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const key = canonicalProjectPath("/srv/stop-concurrent")
+      const otherKey = canonicalProjectPath("/srv/stop-other")
+      const entry = { pid: editor.pid, port: server.port, started_at: 1 }
+      writeRegistryEntry(root, key, entry)
+      // A toolkit writer is mid-rebuild: it holds the shared registry lock.
+      const lock = registryPath() + ".lock"
+      writeFileSync(lock, `${process.pid}:${Math.floor(Date.now() / 1000)}`)
+      const stopping = stopEditor("/srv/stop-concurrent", { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => editor.signalCode !== null, "the stand-in editor to exit")
+      // The plugin must not edit projects.json while the toolkit holds the lock.
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert.deepEqual(lookupEntry(key), entry)
+      // The concurrent writer publishes a registry that also has another project.
+      writeRegistry(root, { [key]: entry, [otherKey]: { pid: 123, port: 456 } })
+      rmSync(lock, { force: true })
+      await stopping
+      assert.equal(lookupEntry(key), undefined)
+      assert.deepEqual(lookupEntry(otherKey), { pid: 123, port: 456 }, "the concurrent update is not lost")
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("cleanup takes over a stale toolkit registry lock", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const key = canonicalProjectPath("/srv/stop-stale-lock")
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lock = registryPath() + ".lock"
+      writeFileSync(lock, `${deadPid()}:${Math.floor(Date.now() / 1000) - 60}`)
+      const started = Date.now()
+      await stopEditor("/srv/stop-stale-lock", { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => editor.signalCode !== null, "the stand-in editor to exit")
+      assert.equal(lookupEntry(key), undefined)
+      assert.ok(Date.now() - started < 5000, "a stale lock is not waited out")
+      assert.equal(existsSync(lock), false, "the lock this call took is released")
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("cleanup keeps a newer editor's entry file", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const unrelated = spawnStandIn()
+    const pid = unrelated.pid as number
+    try {
+      const key = canonicalProjectPath("/srv/stop-entry-file")
+      // A stale projection row whose pid was recycled; the write-side entry
+      // file already names a newer editor.
+      writeRegistryEntry(root, key, {
+        pid,
+        port: await closedPort(),
+        started_at: Math.floor(Date.now() / 1000) - 3600,
+      })
+      const path = entryFilePath(key)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, JSON.stringify({ pid: pid + 1, port: 1234 }))
+      await stopEditor("/srv/stop-entry-file", { graceMs: 100, pollIntervalMs: 10 })
+      assert.equal(isPidAlive(pid), true, "a recycled pid is never signalled")
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { pid: pid + 1, port: 1234 })
+      assert.equal(lookupEntry(key), undefined, "the stale projection row is dropped")
+    } finally {
+      killStandIn(unrelated)
+    }
+  })
+})
+
+test("a shared editor is stopped only by its last live lease", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/shared-editor"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const first = await acquireEditorLease(project)
+      const second = await acquireEditorLease(project)
+      assert.ok(first && second)
+      await first.release()
+      assert.equal(isPidAlive(editor.pid), true, "another instance still uses the editor")
+      assert.notEqual(lookupEntry(key), undefined)
+      await second.release()
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
+      assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("a stale lease does not keep the editor alive", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/stale-lease"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      // A crashed plugin instance left its claim behind.
+      const dir = leaseDir(key)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, `${deadPid()}-gone.lease`), `${deadPid()}\n`)
+      const lease = await acquireEditorLease(project)
+      assert.ok(lease)
+      await lease.release()
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
+      assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("releasing a lease twice is a no-op", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/double-release"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lease = await acquireEditorLease(project)
+      assert.ok(lease)
+      await lease.release()
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
+      // A second release must not throw or act again.
+      await lease.release()
     } finally {
       await server.close()
       killStandIn(editor)

@@ -32,7 +32,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { linkSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import * as os from "node:os"
 import { dirname, join } from "node:path"
@@ -45,8 +45,12 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 60_000
 const DEFAULT_POLL_INTERVAL_MS = 100
 /** Default grace period between SIGTERM and SIGKILL when stopping an editor. */
 const DEFAULT_STOP_GRACE_MS = 10_000
+/** Default wait after SIGKILL: it is immediate except for uninterruptible sleep. */
+const DEFAULT_KILL_WAIT_MS = 1_000
 /** Default poll step while waiting for a stopped editor to exit. */
 const DEFAULT_STOP_POLL_INTERVAL_MS = 100
+/** Clock tolerance when matching a registry entry to a process start time. */
+const START_TIME_TOLERANCE_MS = 2_000
 /** TCP probe budget; a refused loopback connect settles in milliseconds. */
 const PROBE_TIMEOUT_MS = 300
 /** Extra budget on top of the startup timeout while waiting for the lock. */
@@ -57,6 +61,14 @@ const LOCK_STALE_AGE_MS = 60_000
 const LOCK_RETRY_MS = 50
 /** Lock root next to projects.json; one lock directory per project key. */
 const LOCK_ROOT_NAME = "editor-start"
+/** The toolkit's write-side entry directory beside projects.json. */
+const ENTRY_DIR_NAME = "entries"
+/** Root of the per-project editor leases next to projects.json. */
+const LEASE_ROOT_NAME = "editor-uses"
+/** Suffix of one plugin instance's lease file. */
+const LEASE_SUFFIX = ".lease"
+/** How long a lease operation waits for the start lock (covers one stop). */
+const DEFAULT_LEASE_LOCK_WAIT_MS = 15_000
 /** File inside the lock directory that names the holder. */
 const LOCK_OWNER_FILE = "owner"
 /**
@@ -245,14 +257,30 @@ export async function isBridgeAlive(entry: RegistryEntry | undefined): Promise<b
 }
 
 /**
- * Path of one project's start lock. The key is hashed with the toolkit's own
- * recipe (sha256, first 12 hex chars) so every session and worktree targeting
- * the same project directory agrees on one lock, while different worktrees use
+ * 12-char hex hash of a canonical project key: the toolkit's file-name token
+ * (ProjectKey.hash_of: sha256, first 12 hex chars). It names both the
+ * per-instance entry file and the start lock.
+ */
+function projectHash(key: string): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 12)
+}
+
+/**
+ * Path of one project's start lock. Every session and worktree targeting the
+ * same project directory agrees on one lock, while different worktrees use
  * different locks and start in parallel.
  */
 export function lockPath(key: string): string {
-  const hash = createHash("sha256").update(key).digest("hex").slice(0, 12)
-  return join(dirname(registryPath()), LOCK_ROOT_NAME, `${hash}.lock`)
+  return join(dirname(registryPath()), LOCK_ROOT_NAME, `${projectHash(key)}.lock`)
+}
+
+/**
+ * Path of one project's write-side registry entry file
+ * (entries/<hash>.json). The toolkit's editor owns this file - one writer per
+ * project - and derives projects.json from it.
+ */
+export function entryFilePath(key: string): string {
+  return join(dirname(registryPath()), ENTRY_DIR_NAME, `${projectHash(key)}.json`)
 }
 
 interface LockOwner {
@@ -746,12 +774,14 @@ export async function ensureEditor(directory: string, options: EnsureEditorOptio
 export interface StopEditorOptions {
   /** How long the editor gets to exit after SIGTERM before SIGKILL (default 10000). */
   graceMs?: number
+  /** How long to wait for the exit after SIGKILL (default 1000). */
+  killWaitMs?: number
   /** Poll step while waiting for the editor to exit (default 100). */
   pollIntervalMs?: number
 }
 
 /** Send one signal to a pid, best effort; returns whether it was delivered. */
-function signalPid(pid: number, signal: "SIGTERM" | "SIGKILL"): boolean {
+export function signalPid(pid: number, signal: "SIGTERM" | "SIGKILL"): boolean {
   try {
     process.kill(pid, signal)
     return true
@@ -762,7 +792,7 @@ function signalPid(pid: number, signal: "SIGTERM" | "SIGKILL"): boolean {
 }
 
 /** Poll until the pid is gone; returns whether it is, honoring the deadline. */
-async function waitForPidExit(pid: number, timeoutMs: number, pollIntervalMs: number): Promise<boolean> {
+export async function waitForPidExit(pid: number, timeoutMs: number, pollIntervalMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     if (!isPidAlive(pid)) {
@@ -776,15 +806,50 @@ async function waitForPidExit(pid: number, timeoutMs: number, pollIntervalMs: nu
 }
 
 /**
- * Remove one project's registry entry, but only while it still names `pid`.
+ * Remove the records of a dead editor: its write-side entry file and its row
+ * in the derived projects.json.
  *
- * The toolkit deregisters a cleanly exiting editor itself; this covers an
- * editor that was killed or crashed. The write is a read-modify-write with an
- * atomic rename, like the toolkit's own update, so the file is never left
- * half written; concurrent registrations stay last-writer-wins. Best effort by
- * design: a failed removal must not fail the plugin cleanup.
+ * The toolkit rebuilds projects.json from entries/*.json under its own
+ * cooperative lock (projects.json.lock, see registry/store/file_lock.gd), so
+ * this follows that protocol instead of inventing a lock the toolkit would
+ * ignore: both files are updated under the lock, and the entry file is removed
+ * too - editing only the projection would be undone by the next rebuild. The
+ * entry file is removed only while it still names `pid`, so a newer editor's
+ * registration is never deleted.
+ *
+ * Best effort by design: when the lock stays held the records are left as they
+ * are (a stale entry is recoverable), and a failed removal must not fail the
+ * plugin cleanup.
  */
-function removeRegistryEntry(key: string, pid: number): void {
+async function removeRegistryEntry(key: string, pid: number): Promise<void> {
+  if (!(await acquireToolkitLock())) {
+    return
+  }
+  try {
+    removeEntryFile(key, pid)
+    removeProjectionEntry(key, pid)
+  } finally {
+    releaseToolkitLock()
+  }
+}
+
+/** Delete the entry file only while it still belongs to `pid`. */
+function removeEntryFile(key: string, pid: number): void {
+  const path = entryFilePath(key)
+  try {
+    const entry = JSON.parse(readFileSync(path, "utf8")) as RegistryEntry
+    if (entry?.pid !== pid) {
+      // Missing, unreadable, or already rewritten by a newer editor.
+      return
+    }
+    rmSync(path, { force: true })
+  } catch {
+    // Nothing to remove.
+  }
+}
+
+/** Delete the projects.json row only while it still names `pid`. */
+function removeProjectionEntry(key: string, pid: number): void {
   const path = registryPath()
   let temp: string | undefined
   try {
@@ -814,39 +879,322 @@ function removeRegistryEntry(key: string, pid: number): void {
 }
 
 /**
+ * Lock protocol constants mirrored from the toolkit's FileLock
+ * (registry/store/file_lock.gd): a lock file holds "<pid>:<unix seconds>",
+ * is stale after 10 s and contenders back off 50 ms -> 1 s for 10 attempts.
+ */
+const TOOLKIT_LOCK_STALE_SEC = 10
+const TOOLKIT_LOCK_BASE_RETRY_MS = 50
+const TOOLKIT_LOCK_MAX_RETRY_MS = 1000
+const TOOLKIT_LOCK_RETRIES = 10
+
+/** The toolkit's registry lock file beside projects.json. */
+function toolkitLockPath(): string {
+  return `${registryPath()}.lock`
+}
+
+/** Whether another writer holds the toolkit lock and it is not stale yet. */
+function toolkitLockHeld(): boolean {
+  try {
+    const parts = readFileSync(toolkitLockPath(), "utf8").trim().split(":")
+    const timestamp = Number.parseInt(parts[parts.length - 1] ?? "", 10)
+    return Number.isInteger(timestamp) && Math.floor(Date.now() / 1000) - timestamp < TOOLKIT_LOCK_STALE_SEC
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Acquire the toolkit's registry lock, waiting out a fresh holder and taking
+ * over a stale one. Mirrors FileLock.acquire including its check-then-write
+ * race: the lock is advisory on both sides. Returns false when the lock stays
+ * held for the whole retry budget.
+ */
+async function acquireToolkitLock(): Promise<boolean> {
+  let retryMs = TOOLKIT_LOCK_BASE_RETRY_MS
+  for (let attempt = 0; attempt < TOOLKIT_LOCK_RETRIES; attempt++) {
+    if (toolkitLockHeld()) {
+      await delay(retryMs)
+      retryMs = Math.min(retryMs * 2, TOOLKIT_LOCK_MAX_RETRY_MS)
+      continue
+    }
+    try {
+      writeFileSync(toolkitLockPath(), `${process.pid}:${Math.floor(Date.now() / 1000)}`)
+      return true
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+/** Release the toolkit lock, but only while it still names this process. */
+function releaseToolkitLock(): void {
+  try {
+    const pid = Number.parseInt(readFileSync(toolkitLockPath(), "utf8").trim().split(":")[0] ?? "", 10)
+    if (pid === process.pid) {
+      rmSync(toolkitLockPath(), { force: true })
+    }
+  } catch {
+    // Already released or taken over: leave it.
+  }
+}
+
+/**
+ * Kernel start time of a process in epoch milliseconds, or undefined when it
+ * cannot be read. Linux exposes it through /proc: field 22 of /proc/<pid>/stat
+ * (clock ticks since boot, in the userspace ABI's 100 Hz) plus the boot time
+ * from /proc/stat. There is no portable equivalent for the other platforms, so
+ * they report unknown and callers stay conservative.
+ */
+function processStartMs(pid: number): number | undefined {
+  if (os.platform() !== "linux") {
+    return undefined
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+    // The comm field may contain spaces and parentheses: fields start after the
+    // last ")". There, index 0 is field 3 (state) and starttime is field 22.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+    const ticks = Number.parseInt(fields[19] ?? "", 10)
+    const bootLine = readFileSync("/proc/stat", "utf8")
+      .split("\n")
+      .find((line) => line.startsWith("btime "))
+    const bootSeconds = Number.parseInt(bootLine?.slice("btime ".length) ?? "", 10)
+    if (!Number.isInteger(ticks) || !Number.isInteger(bootSeconds)) {
+      return undefined
+    }
+    return (bootSeconds + ticks / 100) * 1000
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Registry started_at in epoch milliseconds. The toolkit writes seconds; some
+ * callers (and tests) write milliseconds. Anything non-positive is unknown.
+ */
+function entryStartedMs(startedAt: unknown): number | undefined {
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt) || startedAt <= 0) {
+    return undefined
+  }
+  return startedAt < 1e12 ? startedAt * 1000 : startedAt
+}
+
+/**
+ * Whether a live pid can still be the process an entry describes: true, false
+ * (clearly recycled), or undefined when the start time cannot be established.
+ * A pid cannot be recycled before the entry naming it was written, so a
+ * process that started after started_at (beyond the whole-second clock
+ * tolerance) belongs to somebody else. Callers must never signal on undefined.
+ */
+export function entryProcessMatches(entry: RegistryEntry): boolean | undefined {
+  if (!isPidAlive(entry.pid)) {
+    return undefined
+  }
+  const startedMs = entryStartedMs(entry.started_at)
+  const processMs = processStartMs(entry.pid)
+  if (startedMs === undefined || processMs === undefined) {
+    return undefined
+  }
+  return processMs <= startedMs + START_TIME_TOLERANCE_MS
+}
+
+/**
  * Stop the Godot editor managed for one project directory.
  *
- * Only this project's registry entry is acted on: when it is live (pid alive
- * and port accepting), the editor gets SIGTERM and, after the grace period,
- * SIGKILL; its registry entry is removed when the toolkit did not deregister
- * it. A missing or dead entry is left alone - another project's editor is
- * never touched, even by pid. Idempotent and never throws: it runs from the
- * plugin cleanup, where a failure must not break the unload.
+ * Only this project's registry entry is acted on. A live entry (pid alive and
+ * port accepting) is the project's editor. A live pid with a closed port is
+ * ambiguous - still importing, wedged, or a recycled pid - so it is only
+ * signalled when its start time proves it is the process the entry describes;
+ * a recycled pid is left running and its stale record is dropped instead.
+ *
+ * The editor gets SIGTERM and, after the grace period, SIGKILL; the wait after
+ * SIGKILL is short because the signal is immediate except for uninterruptible
+ * sleep. A failed SIGTERM delivery is not retried: a pid that is already gone
+ * loses its record, a pid that is still alive (not ours to signal) keeps it.
+ * The registry record is removed only once the process is gone.
+ *
+ * Idempotent and never throws: it runs from the plugin cleanup, where a
+ * failure must not break the unload.
  */
 export async function stopEditor(directory: string, options: StopEditorOptions = {}): Promise<void> {
   const graceMs = options.graceMs ?? DEFAULT_STOP_GRACE_MS
+  const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_STOP_POLL_INTERVAL_MS
   try {
     const key = projectKey(directory)
     const entry = lookupEntry(key)
-    if (!entry || !isPidAlive(entry.pid) || !(await portAccepts(entry.port))) {
+    if (!entry || !isPidAlive(entry.pid)) {
+      // Nothing to stop: missing entry or a dead editor (the next start
+      // overwrites it), and a dead pid says nothing about the port's owner.
       return
     }
     const pid = entry.pid
-    // The entry names this project and both liveness checks passed: this is
-    // the editor to stop.
-    signalPid(pid, "SIGTERM")
+    const portLive = await portAccepts(entry.port)
+    const identity = portLive ? true : entryProcessMatches(entry)
+    if (identity === false) {
+      // The pid was recycled: never signal an unrelated process, but the
+      // record is stale and keeps blocking a fresh start.
+      await removeRegistryEntry(key, pid)
+      return
+    }
+    if (identity === undefined) {
+      // No way to tell a wedged editor from a recycled pid: leave both alone.
+      return
+    }
+    // The entry names this project's editor (live port or verified process).
+    if (!signalPid(pid, "SIGTERM")) {
+      // Delivery failed: already gone, or not ours to signal.
+      if (!isPidAlive(pid)) {
+        await removeRegistryEntry(key, pid)
+      }
+      return
+    }
     if (!(await waitForPidExit(pid, graceMs, pollIntervalMs))) {
       signalPid(pid, "SIGKILL")
-      await waitForPidExit(pid, graceMs, pollIntervalMs)
+      // A process stuck in the kernel (uninterruptible sleep) survives even
+      // SIGKILL; it must not hold the unload for another full grace period.
+      await waitForPidExit(pid, killWaitMs, pollIntervalMs)
     }
     if (!isPidAlive(pid)) {
-      // Only a stopped editor may lose its record: an unkillable process
-      // (uninterruptible sleep, no permission) keeps its entry, so the next
-      // start waits for it instead of running a duplicate.
-      removeRegistryEntry(key, pid)
+      // Only a stopped editor may lose its record: a process that survived
+      // SIGKILL keeps its entry, so the next start waits for it instead of
+      // running a duplicate.
+      await removeRegistryEntry(key, pid)
     }
   } catch {
     // Cleanup must never throw into the plugin runtime.
+  }
+}
+
+/**
+ * A plugin instance's claim on the project's shared editor.
+ *
+ * The registry, the editor and the start lock are machine-wide: several
+ * OpenCode Locations (sessions, worktrees resolving to the same project path,
+ * servers, or a reloading instance) can reuse one editor. Ownership therefore
+ * belongs to the set of live claims, not to one plugin instance: the editor is
+ * stopped only when the last live claim is released.
+ */
+export interface EditorLease {
+  /** Drop this claim; stops the editor when it was the last live user. Idempotent. */
+  release(): Promise<void>
+}
+
+/** Directory holding one project's lease files. */
+export function leaseDir(key: string): string {
+  return join(dirname(registryPath()), LEASE_ROOT_NAME, projectHash(key))
+}
+
+/**
+ * Number of live claims on a project's editor, deleting the lease files of
+ * processes that no longer exist. A pid recycled by an unrelated process is
+ * indistinguishable from a live instance - the same heuristic the rest of the
+ * lifecycle uses - so it may keep an editor alive, never kill one.
+ */
+function liveLeaseCount(dir: string): number {
+  let names: string[]
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return 0
+  }
+  let live = 0
+  for (const name of names) {
+    if (!name.endsWith(LEASE_SUFFIX)) {
+      continue
+    }
+    const path = join(dir, name)
+    let pid: number | undefined
+    try {
+      pid = Number.parseInt(readFileSync(path, "utf8").split("\n")[0] ?? "", 10)
+    } catch {
+      continue
+    }
+    if (isPidAlive(pid)) {
+      live += 1
+    } else {
+      try {
+        rmSync(path, { force: true })
+      } catch {
+        // A stale claim that cannot be removed keeps the editor alive at worst.
+      }
+    }
+  }
+  return live
+}
+
+/**
+ * Claim the project's shared editor for this plugin instance.
+ *
+ * The claim is written under the start lock, so a concurrent last-lease
+ * release either sees it (and leaves the editor) or finishes stopping before
+ * this claim exists - and the caller's next ensureEditor starts a fresh one.
+ * Callers must claim before ensuring the editor.
+ *
+ * Best effort: returns undefined when the claim cannot be written (an
+ * unwritable registry) or the start lock stays held. Without a claim the
+ * cleanup leaves the editor running, which is the safe direction for a shared
+ * resource.
+ */
+export async function acquireEditorLease(directory: string): Promise<EditorLease | undefined> {
+  const key = projectKey(directory)
+  const dir = leaseDir(key)
+  const path = join(dir, `${process.pid}-${randomUUID()}${LEASE_SUFFIX}`)
+  let lock: LockHandle | undefined
+  try {
+    lock = await acquireLock(key, DEFAULT_LEASE_LOCK_WAIT_MS)
+  } catch {
+    // Proceed uncoordinated: the claim still keeps other releases from stopping
+    // the editor, only the acquire/release interleaving is not serialised.
+  }
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path, `${process.pid}\n`)
+  } catch {
+    return undefined
+  } finally {
+    lock?.release()
+  }
+  let released = false
+  return {
+    release: async () => {
+      if (released) {
+        return
+      }
+      released = true
+      try {
+        rmSync(path, { force: true })
+      } catch {
+        // The lease scan below treats an unremovable own claim as live: the
+        // editor stays up, which is safe.
+      }
+      await stopWhenUnused(directory)
+    },
+  }
+}
+
+/**
+ * Stop the project's editor when no live claim is left. Serialised with starts
+ * and other releases through the start lock: a new instance can only claim
+ * while the lock is free, so it is either counted here or starts afterwards.
+ * A held lock means somebody is starting or stopping right now: leave it.
+ */
+async function stopWhenUnused(directory: string): Promise<void> {
+  const key = projectKey(directory)
+  let lock: LockHandle
+  try {
+    lock = await acquireLock(key, DEFAULT_LEASE_LOCK_WAIT_MS)
+  } catch {
+    return
+  }
+  try {
+    if (liveLeaseCount(leaseDir(key)) > 0) {
+      return
+    }
+    await stopEditor(directory)
+  } finally {
+    lock.release()
   }
 }
