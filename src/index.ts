@@ -13,18 +13,19 @@
  * instead of a static mcp.godot entry in opencode.json. Its port is always the
  * one the editor listens on right now: the editor picks a port at runtime, so
  * a restart can change it, and a stale port would silently disconnect the
- * bridge. Both the editor and the MCP registration are bound to the plugin
- * instance, which belongs to one OpenCode Location: the cleanup returned by
- * setup() stops the editor and disposes the registration when the Location is
- * evicted or reloaded.
+ * bridge. The MCP registration is bound to this plugin instance, which belongs
+ * to one OpenCode Location, and is disposed when the Location is evicted or
+ * reloaded. The editor is a machine-wide shared resource: this instance claims
+ * it with a lease and the cleanup stops it only when the last live claim is
+ * released (see editor.ts).
  *
  * Plugin options (opencode.json):
  *   godotPath        Godot executable (default "godot", resolved via PATH)
  *   startupTimeoutMs how long to wait for a starting editor (default 60000)
  */
 import { Plugin } from "@opencode/plugin"
-import { ensureEditor, stopEditor, type EnsureEditorOptions } from "./editor.ts"
-import { editorPort, godotMcpServer } from "./mcp.ts"
+import { acquireEditorLease, ensureEditor, type EnsureEditorOptions } from "./editor.ts"
+import { createPortSync, editorPort, godotMcpServer } from "./mcp.ts"
 
 /** MCP tool names of the project's Godot server are namespaced "godot_*". */
 const GODOT_TOOL_PREFIX = "godot_"
@@ -50,48 +51,63 @@ export default Plugin.define({
     const options = readOptions((ctx.options ?? {}) as Record<string, unknown>)
     const directory = ctx.location.directory
 
-    // The port the bridge must dial, kept in sync with the live editor. Every
-    // ensure refreshes it and reports a change so the registration is
-    // re-applied (the transform below reads the current value on replay).
-    let port: number | undefined
-    const refreshPort = async (): Promise<boolean> => {
-      const next = editorPort(await ensureEditor(directory, options))
-      const changed = next !== port
-      port = next
-      return changed
-    }
-
-    // Start deterministically before the Godot LSP bridge comes up. A failure
-    // here is reported, not hidden: the tool hook below retries the start, so
-    // a transient failure can still recover within the session.
+    // Claim the project's shared editor before ensuring it: the editor is
+    // machine-wide, so another Location may be using the same one, and the
+    // cleanup below may only stop it when this was the last live claim.
+    const lease = await acquireEditorLease(directory)
     try {
-      await refreshPort()
+      // The port the bridge must dial, kept in sync with the live editor. Every
+      // ensure refreshes it and re-applies the registration when it changed (the
+      // transform below reads the current value on replay). The applied port is
+      // committed only after a successful reload: a failed reload is retried by
+      // the next hook instead of being skipped as "unchanged".
+      const portSync = createPortSync(() => ctx.mcp.reload())
+
+      // Start deterministically before the Godot LSP bridge comes up. A failure
+      // here is reported, not hidden: the tool hook below retries the start, so
+      // a transient failure can still recover within the session.
+      try {
+        portSync.observe(editorPort(await ensureEditor(directory, options)))
+      } catch (error) {
+        console.error(`[godot-editor] ${error instanceof Error ? error.message : String(error)}`)
+      }
+
+      // The MCP server lives exactly as long as this plugin instance: the
+      // registration is disposed by the cleanup below.
+      const mcpRegistration = await ctx.mcp.transform((editor) => {
+        editor.set("godot", godotMcpServer(portSync.current()))
+      })
+      // The registration above already carries the observed port.
+      portSync.markApplied()
+
+      await ctx.tool.hook("execute.before", async (event) => {
+        if (!event.tool.startsWith(GODOT_TOOL_PREFIX)) {
+          return
+        }
+        // An explicit diagnostic is better than letting the bridge fail later:
+        // a Godot tool without a reachable editor cannot work.
+        await portSync.sync(editorPort(await ensureEditor(directory, options)))
+      })
+
+      // Runs when the plugin unloads, which happens on Location eviction or
+      // reload: the MCP registration must not outlive it, and the shared editor
+      // is stopped only when no other live instance still claims it. Without a
+      // claim the editor is deliberately left running - it may belong to
+      // another Location.
+      return async () => {
+        if (lease) {
+          await lease.release()
+        }
+        await mcpRegistration.dispose()
+      }
     } catch (error) {
-      console.error(`[godot-editor] ${error instanceof Error ? error.message : String(error)}`)
-    }
-
-    // The MCP server lives exactly as long as this plugin instance: the
-    // registration is disposed by the cleanup below.
-    const mcpRegistration = await ctx.mcp.transform((editor) => {
-      editor.set("godot", godotMcpServer(port))
-    })
-
-    await ctx.tool.hook("execute.before", async (event) => {
-      if (!event.tool.startsWith(GODOT_TOOL_PREFIX)) {
-        return
+      // A setup that fails leaves no cleanup behind: drop the claim now so an
+      // editor shared with another instance is not kept alive by an instance
+      // that never started.
+      if (lease) {
+        await lease.release()
       }
-      // An explicit diagnostic is better than letting the bridge fail later:
-      // a Godot tool without a reachable editor cannot work.
-      if (await refreshPort()) {
-        await ctx.mcp.reload()
-      }
-    })
-
-    // Runs when the plugin unloads, which happens on Location eviction or
-    // reload: neither the editor nor the MCP registration may outlive it.
-    return async () => {
-      await stopEditor(directory)
-      await mcpRegistration.dispose()
+      throw error
     }
   },
 })

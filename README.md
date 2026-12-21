@@ -2,8 +2,10 @@
 
 OpenCode server plugin: registers the Godot MCP server and keeps the project's
 headless Godot editor running so the Godot MCP bridge and the Godot LSP bridge
-have a live instance to talk to. Both live exactly as long as the plugin
-instance - one OpenCode Location - and are torn down when it unloads.
+have a live instance to talk to. The MCP registration lives exactly as long as
+the plugin instance (one OpenCode Location). The editor is a machine-wide
+shared resource: every plugin instance using it holds a lease, and it is
+stopped when the last live lease is released.
 
 ## Install
 
@@ -58,11 +60,15 @@ toolkit's WebSocket handshake with the session token.
 - Pins the bridge to the editor's live command port (`GODOT_MCP_EDITOR_PORT`
   from the registry entry) and re-applies the registration when a restarted
   editor picks a different port; without a live port the bridge keeps its own
-  registry discovery.
+  registry discovery. A failed re-application is retried on the next Godot tool
+  call instead of being skipped because the port itself did not change.
 - Ensures the editor in `setup()`, before the Godot LSP starts, and again
   before every `godot_*` tool call.
 - If a live bridge exists, it is reused - across sessions too, since the
   registry is shared.
+- Each plugin instance claims the editor with a lease before using it, so an
+  unload of one Location never stops an editor another live instance still
+  uses; see [Sharing the editor](#sharing-the-editor).
 - Otherwise one headless editor is started:
 
       godot --headless --editor --path <project directory>
@@ -89,8 +95,10 @@ toolkit's WebSocket handshake with the session token.
   explicit diagnostic (registry path, last entry, possible causes) on timeout.
 
 On unload - Location eviction after the idle timeout, or a reload - the cleanup
-returned by `setup()` stops the project's editor and disposes the MCP
-registration; see [Stopping the editor](#stopping-the-editor).
+returned by `setup()` releases this instance's lease and disposes the MCP
+registration. The project's editor is stopped only when no other live instance
+still holds a lease; see [Sharing the editor](#sharing-the-editor) and
+[Stopping the editor](#stopping-the-editor).
 
 ## Start lock limits
 
@@ -176,20 +184,56 @@ to its editor's entry. To keep that working:
   same. Give a worktree a distinct `application/config/name` if MCP log tools
   must not interleave output (see the toolkit's `docs/multi-instance.md`).
 
+## Sharing the editor
+
+The registry, the editor and the start lock are machine-wide: every OpenCode
+Location that resolves to the same project path - sessions, worktrees reached
+through a symlink, several servers, or a reloading instance overlapping its
+predecessor - shares one editor. The toolkit supports exactly one editor per
+project path (`docs/multi-instance.md`, Pattern C).
+
+Ownership therefore belongs to the set of live users, not to one plugin
+instance. Each instance writes a lease file under
+`<registry>/editor-uses/<hash>/` before ensuring the editor, and releases it on
+unload. Leases are written and released under the start lock, so a new claim is
+either seen by the last release or made after the editor was stopped (the next
+`ensureEditor` then starts a fresh one). A lease whose process no longer exists
+is collected on the next release; as everywhere else, a recycled pid can keep
+an editor alive, but can never get one killed.
+
+The editor is stopped when the last live lease is released. If a lease cannot
+be written (unwritable registry, start lock stuck), the instance leaves the
+editor running on unload: leaking one editor is the safe direction for a
+resource another Location may be using. The MCP registration is not shared -
+it belongs to the instance and is always disposed on unload.
+
 ## Stopping the editor
 
-The editor and the MCP registration belong to the plugin instance, and the
-plugin instance belongs to one OpenCode Location. When the Location is evicted
-(after its idle timeout) or reloaded, the plugin unloads and its cleanup:
+Only the project's own registry entry is acted on; another project's editor is
+never touched, even by pid. A missing entry, or one whose pid is already dead,
+is left alone.
 
-- stops the editor recorded for this project in the registry: `SIGTERM`, a
-  grace period of up to 10 s (polled), then `SIGKILL` if it is still alive;
-- removes the registry entry when the toolkit did not deregister it, and
-  disposes the MCP registration.
+- A live entry (pid alive and port accepting) is the project's editor.
+- A live pid with a closed port is ambiguous: still importing, wedged, or a
+  recycled pid. It is signalled only when its process start time proves it is
+  the process the entry describes (`started_at` is compared with `/proc` on
+  Linux, with a whole-second tolerance). A recycled pid is left running and its
+  stale record is dropped instead; when identity cannot be established, both
+  are left alone.
+- The editor gets `SIGTERM`, then `SIGKILL` after the grace period (10 s), then
+  a short bounded wait (1 s) - `SIGKILL` is immediate except for uninterruptible
+  sleep, so it does not get a second full grace period. A process that survives
+  keeps its entry, so the next start waits instead of running a duplicate.
+- A failed `SIGTERM` delivery is not retried: a process that is already gone
+  loses its record, one that is alive but not ours to signal keeps it.
 
-A missing or dead entry is left alone, and another project's editor is never
-touched: several Locations can share one machine without accumulating
-editors.
+Removing a dead editor's record follows the toolkit's own writer protocol.
+`projects.json` is a derived read model rebuilt from `entries/*.json` under
+`projects.json.lock` (the toolkit's `FileLock`), so the plugin takes the same
+lock, deletes the write-side entry file only while it still names the dead pid,
+and removes the projection row only while it still names it. If the lock stays
+held, the record is left in place: a stale entry is recoverable, a lost
+concurrent update is not.
 
 To stop it by hand (for example after a plugin crash):
 
