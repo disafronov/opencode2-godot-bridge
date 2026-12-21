@@ -5,6 +5,15 @@ headless Godot editor running so the Godot MCP bridge and the Godot LSP bridge
 have a live instance to talk to. Both live exactly as long as the plugin
 instance - one OpenCode Location - and are torn down when it unloads.
 
+## Prerequisites
+
+The Godot project needs the
+[Godot MCP Toolkit](https://github.com/NPGameDev/godot-mcp-toolkit) addon
+installed and enabled: the plugin starts and manages the editor, but the MCP
+server inside it and the registry the bridge discovers come from that addon.
+This plugin does not install the addon - put `addons/godot_mcp_toolkit` into the
+project and enable it in **Project Settings → Plugins**.
+
 ## Install
 
 ```bash
