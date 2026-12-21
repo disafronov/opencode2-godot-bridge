@@ -23,7 +23,7 @@ Options use the object form, see [Options](#options).
 
 ## Platform
 
-Linux. The editor lifecycle relies on POSIX process signals and the runner's
+Linux. The editor lifecycle relies on POSIX process signals and the plugin's
 start lock uses Linux abstract-namespace sockets.
 
 ## What "editor available" means
@@ -194,8 +194,8 @@ editors.
 To stop it by hand (for example after a plugin crash):
 
 ```bash
-# Linux/macOS: kill the editor recorded for this project
-pid=$(jq -r '.by_path["/abs/project/path"].pid' "$XDG_DATA_HOME/godot-mcp-toolkit/projects.json")
+# Linux: kill the editor recorded for this project
+pid=$(jq -r '.by_path["/abs/project/path"].pid' "${XDG_DATA_HOME:-$HOME/.local/share}/godot-mcp-toolkit/projects.json")
 kill "$pid"
 ```
 
