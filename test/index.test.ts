@@ -8,13 +8,13 @@
 
 import assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 
-import { acquireLock, projectKey } from "../src/editor.ts"
+import { acquireLock, leaseDir, projectKey } from "../src/editor.ts"
 import plugin from "../src/index.ts"
 
 /** Listen on a random loopback port; resolves with the port. */
@@ -91,7 +91,7 @@ test("a failed MCP reload is retried on the next godot tool call", async () => {
     let reloads = 0
     const ctx = {
       location: { directory: project },
-      options: {},
+      options: { stopDelayMs: 0 },
       mcp: {
         transform: async (callback: (target: typeof editor) => void) => {
           transforms.push(callback)
@@ -160,7 +160,7 @@ test("a failed MCP reload is retried on the next godot tool call", async () => {
   }
 })
 
-test("setup fails closed while the editor start lock is held", async () => {
+test("the godot tool hook fails closed while the editor start lock is held", async () => {
   const dataHome = mkdtempSync(join(tmpdir(), "godot-editor-index-"))
   const previous = process.env.XDG_DATA_HOME
   process.env.XDG_DATA_HOME = dataHome
@@ -171,40 +171,108 @@ test("setup fails closed while the editor start lock is held", async () => {
     writeRegistry(project, editorProcess.pid as number, server.port)
     const held = await acquireLock(projectKey(project), 1000)
     try {
+      type Hook = (event: { tool: string }) => Promise<void>
+      let hook: Hook | undefined
+      const applied = new Map<string, RegisteredServer>()
+      const editor = {
+        set(name: string, server: RegisteredServer): void {
+          applied.set(name, server)
+        },
+      }
       let transformed = false
-      let hooked = false
       const ctx = {
         location: { directory: project },
         // A short startup budget bounds the lease's wait for the start lock.
-        options: { startupTimeoutMs: 50 },
+        options: { startupTimeoutMs: 50, stopDelayMs: 0 },
         mcp: {
-          transform: async () => {
+          transform: async (callback: (target: typeof editor) => void) => {
             transformed = true
-            return { dispose: async () => {} }
+            callback(editor)
+            return { dispose: async () => applied.clear() }
           },
           reload: async () => {},
         },
         tool: {
-          hook: async () => {
-            hooked = true
+          hook: async (_name: string, callback: Hook) => {
+            hook = callback
           },
         },
       }
+      const cleanup = await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
+      assert.equal(typeof cleanup, "function")
+      assert.equal(transformed, true, "the MCP registration is made without claiming the editor")
+      assert.equal(existsSync(leaseDir(projectKey(project))), false, "setup does not claim the editor")
       // Another instance may be stopping the editor: without a claim this one
-      // could lose the editor mid-use, so the setup fails instead.
-      await assert.rejects(
-        async () => plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0]),
-        /editor-start lock/,
-      )
-      assert.equal(transformed, false, "no registration is made without a claim")
-      assert.equal(hooked, false, "no tool hook is installed without a claim")
+      // could lose the editor mid-use, so the tool call fails closed instead
+      // of using it unprotected.
+      await assert.rejects(hook!({ tool: "godot_editor_screenshot" }), /editor-start lock/)
       assert.equal(editorProcess.signalCode, null, "the editor is never touched")
+      held.release()
+      await hook!({ tool: "godot_editor_screenshot" })
+      assert.equal(applied.get("godot")?.environment.GODOT_MCP_EDITOR_PORT, String(server.port))
+      await cleanup!()
+      await waitFor(() => editorProcess.signalCode !== null, "the stand-in editor to exit")
     } finally {
       held.release()
     }
   } finally {
     await server.close()
     killStandIn(editorProcess)
+    if (previous === undefined) {
+      delete process.env.XDG_DATA_HOME
+    } else {
+      process.env.XDG_DATA_HOME = previous
+    }
+    rmSync(dataHome, { recursive: true, force: true })
+    rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test("setup neither claims nor starts the editor until a godot tool is called", async () => {
+  const dataHome = mkdtempSync(join(tmpdir(), "godot-editor-index-"))
+  const previous = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = dataHome
+  const project = mkdtempSync(join(tmpdir(), "godot-editor-project-"))
+  try {
+    type Hook = (event: { tool: string }) => Promise<void>
+    let hook: Hook | undefined
+    const applied = new Map<string, RegisteredServer>()
+    const editor = {
+      set(name: string, server: RegisteredServer): void {
+        applied.set(name, server)
+      },
+    }
+    let reloads = 0
+    const ctx = {
+      location: { directory: project },
+      options: { godotPath: "/nonexistent/godot", startupTimeoutMs: 100, stopDelayMs: 0 },
+      mcp: {
+        transform: async (callback: (target: typeof editor) => void) => {
+          callback(editor)
+          return { dispose: async () => applied.clear() }
+        },
+        reload: async () => {
+          reloads += 1
+        },
+      },
+      tool: {
+        hook: async (_name: string, callback: Hook) => {
+          hook = callback
+        },
+      },
+    }
+    const cleanup = await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
+    assert.equal(typeof cleanup, "function")
+    assert.equal(existsSync(leaseDir(projectKey(project))), false, "setup does not claim the editor")
+    assert.equal(applied.get("godot")?.environment.GODOT_MCP_EDITOR_PORT, undefined)
+    // A non-godot tool never claims or starts anything.
+    await hook!({ tool: "bash" })
+    assert.equal(existsSync(leaseDir(projectKey(project))), false)
+    // The first godot tool call claims the editor and fails explicitly.
+    await assert.rejects(hook!({ tool: "godot_editor_screenshot" }), /cannot start/)
+    assert.equal(reloads, 0)
+    await cleanup!()
+  } finally {
     if (previous === undefined) {
       delete process.env.XDG_DATA_HOME
     } else {
