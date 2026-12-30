@@ -958,8 +958,8 @@ test("a shared editor is stopped only by its last live lease", { skip: process.p
       const project = "/srv/shared-editor"
       const key = canonicalProjectPath(project)
       writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
-      const first = await acquireEditorLease(project)
-      const second = await acquireEditorLease(project)
+      const first = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
+      const second = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
       assert.ok(first && second)
       await first.release()
       assert.equal(isPidAlive(editor.pid), true, "another instance still uses the editor")
@@ -986,7 +986,7 @@ test("a stale lease does not keep the editor alive", { skip: process.platform ==
       const dir = leaseDir(key)
       mkdirSync(dir, { recursive: true })
       writeFileSync(join(dir, `${deadPid()}-gone.lease`), `${deadPid()}\n`)
-      const lease = await acquireEditorLease(project)
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
       assert.ok(lease)
       await lease.release()
       await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
@@ -1006,7 +1006,7 @@ test("releasing a lease twice is a no-op", { skip: process.platform === "win32" 
       const project = "/srv/double-release"
       const key = canonicalProjectPath(project)
       writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
-      const lease = await acquireEditorLease(project)
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
       assert.ok(lease)
       await lease.release()
       await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
@@ -1035,7 +1035,7 @@ test("a lease claim never writes behind a start lock holder", async () => {
       held.release()
     }
     // Once the lock is free the claim succeeds.
-    const lease = await acquireEditorLease(project, 1000)
+    const lease = await acquireEditorLease(project, 1000, { stopDelayMs: 0 })
     await lease.release()
   })
 })
@@ -1048,7 +1048,7 @@ test("an unreadable lease entry keeps the editor alive", { skip: process.platfor
       const project = "/srv/unreadable-lease"
       const key = canonicalProjectPath(project)
       writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
-      const lease = await acquireEditorLease(project)
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
       // A foreign claim that cannot be read (a directory: EISDIR on every
       // platform). It may belong to a live instance.
       mkdirSync(join(leaseDir(key), "foreign.lease"), { recursive: true })
@@ -1070,7 +1070,7 @@ test("an unreadable lease directory keeps the editor alive", { skip: process.pla
       const project = "/srv/unreadable-lease-dir"
       const key = canonicalProjectPath(project)
       writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
-      const lease = await acquireEditorLease(project)
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
       // Enumerating the claims now fails with ENOTDIR, which is not proof that
       // nobody uses the editor.
       const dir = leaseDir(key)
@@ -1082,6 +1082,131 @@ test("an unreadable lease directory keeps the editor alive", { skip: process.pla
     } finally {
       await server.close()
       killStandIn(editor)
+    }
+  })
+})
+
+test("the editor stops after the stop delay when nobody reuses it", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/grace-stop"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 120 })
+      await lease.release()
+      assert.equal(isPidAlive(editor.pid), true, "the editor outlives the last release for the stop delay")
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped after the delay")
+      await waitFor(() => lookupEntry(key) === undefined, "the editor's registry record to be removed")
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("a new lease cancels a pending delayed stop", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/grace-reuse"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const first = await acquireEditorLease(project, undefined, { stopDelayMs: 120 })
+      await first.release()
+      const second = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      assert.equal(isPidAlive(editor.pid), true, "the new claim cancelled the pending stop")
+      assert.notEqual(lookupEntry(key), undefined)
+      await second.release()
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped after the last release")
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+test("a lease left by another dead instance of this process does not keep the editor alive", { skip: process.platform === "win32" }, async () => {
+  await withTempRegistry(async (root) => {
+    const server = await listen()
+    const editor = spawnStandIn()
+    try {
+      const project = "/srv/leftover-lease"
+      const key = canonicalProjectPath(project)
+      writeRegistryEntry(root, key, { pid: editor.pid, port: server.port, started_at: 1 })
+      const lease = await acquireEditorLease(project, undefined, { stopDelayMs: 0 })
+      // Every plugin instance shares this pid: a lease file of a dead instance
+      // carries the same pid but is not a live claim of this process.
+      const leftover = join(leaseDir(key), `${process.pid}-leftover.lease`)
+      writeFileSync(leftover, `${process.pid}\n`)
+      await lease.release()
+      await waitFor(() => editor.signalCode !== null, "the editor to be stopped")
+      assert.equal(existsSync(leftover), false, "the leftover claim is removed")
+      assert.equal(lookupEntry(key), undefined)
+    } finally {
+      await server.close()
+      killStandIn(editor)
+    }
+  })
+})
+
+/** A stand-in headless editor process whose command line matches the scan. */
+function spawnProjectEditor(project: string): ChildProcess {
+  const root = mkdtempSync(join(tmpdir(), "godot-editor-stray-"))
+  const script = join(root, "stray-editor.mjs")
+  writeFileSync(script, "setInterval(() => {}, 1000)\n")
+  return spawn(process.execPath, [script, "--headless", "--editor", "--path", project], { stdio: "ignore" })
+}
+
+/** Wait until a process command line is visible in /proc. */
+async function waitForCommandLine(pid: number | undefined, marker: string): Promise<void> {
+  assert.equal(typeof pid, "number")
+  await waitFor(() => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(marker)
+    } catch {
+      return false
+    }
+  }, `process ${pid} to start with ${marker}`)
+}
+
+test("stopEditor stops a stray headless editor the registry does not know", { skip: process.platform !== "linux" }, async () => {
+  await withTempRegistry(async () => {
+    const project = "/srv/stray-editor"
+    const otherProject = "/srv/stray-other"
+    const stray = spawnProjectEditor(project)
+    const other = spawnProjectEditor(otherProject)
+    try {
+      await waitForCommandLine(stray.pid, "--headless")
+      await waitForCommandLine(other.pid, "--headless")
+      await stopEditor(project, { graceMs: 5000, pollIntervalMs: 10 })
+      await waitFor(() => stray.signalCode !== null, "the stray editor to be stopped")
+      assert.equal(stray.signalCode, "SIGTERM")
+      assert.equal(isPidAlive(other.pid), true, "another project's headless editor is untouched")
+    } finally {
+      killStandIn(stray)
+      killStandIn(other)
+    }
+  })
+})
+
+test("ensureEditor stops a stray editor of the project before starting a new one", { skip: process.platform !== "linux" }, async () => {
+  await withTempRegistry(async () => {
+    const fake = makeFakeGodot({ registerAfterMs: 20 })
+    const project = "/srv/ensure-stray"
+    const stray = spawnProjectEditor(project)
+    try {
+      await waitForCommandLine(stray.pid, "--headless")
+      const entry = await ensureEditor(project, { godotPath: fake.command, startupTimeoutMs: 3000, pollIntervalMs: 20 })
+      assert.equal(typeof entry.pid, "number")
+      await waitFor(() => stray.signalCode !== null, "the stray editor to be stopped")
+      assert.equal(fake.runs(), 1, "exactly one fresh editor is started")
+    } finally {
+      killStandIn(stray)
+      fake.stop()
     }
   })
 })

@@ -71,13 +71,16 @@ toolkit's WebSocket handshake with the session token.
   editor picks a different port; without a live port the bridge keeps its own
   registry discovery. A failed re-application is retried on the next Godot tool
   call instead of being skipped because the port itself did not change.
-- Ensures the editor in `setup()`, before the Godot LSP starts, and again
-  before every `godot_*` tool call.
+- Does not start or claim an editor in `setup()`: a Location that merely
+  loads (a session read, an automation, a watcher) only observes an already
+  running editor to pin its port and registers the MCP server, so it never
+  pays for a Godot process it does not use.
+- Claims the editor with a lease and ensures it before the first `godot_*`
+  tool call, and ensures it again before every later `godot_*` tool call, so
+  a session that outlives the editor (or started before it) recovers instead
+  of failing with a bridge error.
 - If a live bridge exists, it is reused - across sessions too, since the
   registry is shared.
-- Each plugin instance claims the editor with a lease before using it, so an
-  unload of one Location never stops an editor another live instance still
-  uses; see [Sharing the editor](#sharing-the-editor).
 - Otherwise one headless editor is started:
 
       godot --headless --editor --path <project directory>
@@ -105,8 +108,9 @@ toolkit's WebSocket handshake with the session token.
 
 On unload - Location eviction after the idle timeout, or a reload - the cleanup
 returned by `setup()` releases this instance's lease and disposes the MCP
-registration. The project's editor is stopped only when no other live instance
-still holds a lease; see [Sharing the editor](#sharing-the-editor) and
+registration. When the last live lease is released, the editor is kept for the
+stop delay (`stopDelayMs`, default 5 minutes) and stopped afterwards unless a
+new claim arrives; see [Sharing the editor](#sharing-the-editor) and
 [Stopping the editor](#stopping-the-editor).
 
 ## Start lock limits
@@ -176,6 +180,8 @@ Passed through the `plugins` entry of `opencode.json(c)`:
   (default `godot`).
 - `startupTimeoutMs` - how long to wait for a starting editor (default
   `60000`). A first import of a large project can exceed the default.
+- `stopDelayMs` - how long the editor outlives the last released lease
+  (default `300000`; `0` stops it immediately).
 
 ## Parallel work in git worktrees
 
@@ -206,22 +212,29 @@ predecessor - shares one editor. The toolkit supports exactly one editor per
 project path (`docs/multi-instance.md`, Pattern C).
 
 Ownership therefore belongs to the set of live users, not to one plugin
-instance. Each instance writes a lease file under
-`<registry>/editor-uses/<hash>/` before ensuring the editor, and releases it on
-unload. Leases are written and released under the start lock, so a new claim is
-either seen by the last release or made after the editor was stopped (the next
-`ensureEditor` then starts a fresh one). A lease whose process no longer exists
-is collected on the next release; as everywhere else, a recycled pid can keep
-an editor alive, but can never get one killed.
+instance. The first `godot_*` call writes a lease file under
+`<registry>/editor-uses/<hash>/`, and unload releases it. Leases are written
+and released under the start lock, so a new claim is either seen by the last
+release or made after the editor was stopped (the next `ensureEditor` then
+starts a fresh one). Every plugin instance lives in the same OpenCode server
+process, so the pid in the lease file cannot distinguish a live claim from a
+leftover one: own claims count as live only while this process still holds
+them (`LIVE_LEASES`), and a leftover file of a dead instance is collected on
+the next scan. A foreign pid that no longer exists is collected too; a
+recycled foreign pid can keep an editor alive, but can never get one killed.
 
-The editor is stopped when the last live lease is released. A claim waits for
-the start lock up to the startup budget (a start or a stop legitimately holds
-it that long); if it still cannot be written, the plugin setup fails instead of
-using the editor unprotected. An unreadable lease directory or lease file is
-treated as "possibly in use": the editor is never stopped on unknown state,
-because leaking one editor is the safe direction for a resource another
-Location may be using. The MCP registration is not shared - it belongs to the
-instance and is always disposed on unload.
+The editor is stopped after the stop delay once the last live lease is
+released, unless a new claim arrives first: a Location evicted and re-entered
+soon after reuses the running editor instead of paying a new import. A claim
+waits for the start lock up to the startup budget (a start or a stop
+legitimately holds it that long); if it still cannot be written, the tool call
+fails instead of using the editor unprotected. A stop that cannot take the
+lock within its wait is retried in the background a bounded number of times.
+An unreadable lease directory or lease file is treated as "possibly in use":
+the editor is never stopped on unknown state, because leaking one editor is
+the safe direction for a resource another Location may be using. The MCP
+registration is not shared - it belongs to the instance and is always disposed
+on unload.
 
 ## Stopping the editor
 
@@ -242,6 +255,12 @@ is left alone.
   keeps its entry, so the next start waits instead of running a duplicate.
 - A failed `SIGTERM` delivery is not retried: a process that is already gone
   loses its record, one that is alive but not ours to signal keeps it.
+- On Linux the plugin also scans `/proc` for running headless editors of the
+  same project by their command line (`--headless`, `--editor`,
+  `--path <project>`). Such an editor whose registry record was overwritten or
+  lost - an orphan - is stopped too, and `ensureEditor` stops strays before
+  starting a fresh editor so a project never keeps two. A process whose
+  command line does not match this project is never touched.
 
 Removing a dead editor's record follows the toolkit's own writer protocol.
 `projects.json` is a derived read model rebuilt from `entries/*.json` under

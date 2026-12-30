@@ -69,6 +69,26 @@ const LEASE_ROOT_NAME = "editor-uses"
 const LEASE_SUFFIX = ".lease"
 /** How long a release waits for the start lock (covers one stop) before leaving the editor. */
 const DEFAULT_RELEASE_LOCK_WAIT_MS = 15_000
+/**
+ * How long the editor outlives the last released lease. A Location that is
+ * evicted and re-entered soon after reuses the running editor instead of
+ * paying a fresh import; an editor nobody came back for is stopped after this
+ * delay.
+ */
+export const DEFAULT_STOP_DELAY_MS = 5 * 60 * 1000
+/** Wait before retrying a stop that could not take the start lock. */
+const STOP_LOCK_RETRY_MS = 30_000
+/** Bound of the background stop retries: a permanently held lock is left alone. */
+const MAX_STOP_LOCK_RETRIES = 5
+/**
+ * Lease files this process currently holds, by full path. Every plugin
+ * instance lives in the same OpenCode server process, so the pid alone cannot
+ * tell a live claim from a leftover one: membership here is the liveness proof
+ * for own claims.
+ */
+const LIVE_LEASES = new Set<string>()
+/** Pending delayed stops, by canonical project key. */
+const PENDING_STOPS = new Map<string, ReturnType<typeof setTimeout>>()
 /** File inside the lock directory that names the holder. */
 const LOCK_OWNER_FILE = "owner"
 /**
@@ -742,6 +762,10 @@ export async function ensureEditor(directory: string, options: EnsureEditorOptio
       // A live pid is already starting the editor; just wait.
       return await waitForBridge(key, { timeoutMs, pollIntervalMs })
     }
+    // Unregistered headless editors of this project (an orphan whose registry
+    // row was overwritten, or a leftover from an older plugin version) would
+    // become a duplicate: stop them before a fresh start under the lock.
+    await stopStrayEditors(key, stopTimings({}))
     const child = await startEditor(godotPath, directory)
     if (typeof child.pid === "number") {
       // The lock now outlives this process: while the editor runs, a later
@@ -1018,51 +1042,149 @@ export function entryProcessMatches(entry: RegistryEntry): boolean | undefined {
  * Idempotent and never throws: it runs from the plugin cleanup, where a
  * failure must not break the unload.
  */
+interface StopTimings {
+  graceMs: number
+  killWaitMs: number
+  pollIntervalMs: number
+}
+
+/** Resolve the stop timings from the caller's options and the defaults. */
+function stopTimings(options: StopEditorOptions): StopTimings {
+  return {
+    graceMs: options.graceMs ?? DEFAULT_STOP_GRACE_MS,
+    killWaitMs: options.killWaitMs ?? DEFAULT_KILL_WAIT_MS,
+    pollIntervalMs: options.pollIntervalMs ?? DEFAULT_STOP_POLL_INTERVAL_MS,
+  }
+}
+
+/**
+ * Pids of running headless editors of one project directory, found by their
+ * command line: --headless, --editor and --path <project key>. This finds
+ * editors the registry no longer names - an overwritten registry row or an
+ * editor left by an older plugin version - which the registry lookup alone
+ * can never stop. Returns undefined when /proc is unavailable (non-Linux), so
+ * callers never act on an unverifiable list.
+ */
+function findProjectEditors(key: string): number[] | undefined {
+  if (os.platform() !== "linux") {
+    return undefined
+  }
+  let entries: string[]
+  try {
+    entries = readdirSync("/proc")
+  } catch {
+    return undefined
+  }
+  const found: number[] = []
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) {
+      continue
+    }
+    const pid = Number(name)
+    if (pid === process.pid) {
+      continue
+    }
+    let raw: string
+    try {
+      raw = readFileSync(`/proc/${pid}/cmdline`, "utf8")
+    } catch {
+      continue
+    }
+    const args = raw.split("\0").filter((argument) => argument.length > 0)
+    if (!args.includes("--headless") || !args.includes("--editor")) {
+      continue
+    }
+    const index = args.indexOf("--path")
+    const directory = index === -1 ? undefined : args[index + 1]
+    if (directory === undefined) {
+      continue
+    }
+    if (projectKey(directory) === key) {
+      found.push(pid)
+    }
+  }
+  return found
+}
+
+/** Signal one editor to exit: SIGTERM, then SIGKILL after the grace period. */
+async function stopPid(pid: number, timings: StopTimings): Promise<boolean> {
+  if (!signalPid(pid, "SIGTERM")) {
+    return !isPidAlive(pid)
+  }
+  if (!(await waitForPidExit(pid, timings.graceMs, timings.pollIntervalMs))) {
+    signalPid(pid, "SIGKILL")
+    // A process stuck in the kernel (uninterruptible sleep) survives even
+    // SIGKILL; it must not hold the caller for another full grace period.
+    await waitForPidExit(pid, timings.killWaitMs, timings.pollIntervalMs)
+  }
+  return !isPidAlive(pid)
+}
+
+/** Stop the editor named by the registry entry, if there is a live one. */
+async function stopRegistryEditor(key: string, timings: StopTimings): Promise<void> {
+  const entry = lookupEntry(key)
+  if (!entry || !isPidAlive(entry.pid)) {
+    // Nothing to stop: missing entry or a dead editor (the next start
+    // overwrites it), and a dead pid says nothing about the port's owner.
+    return
+  }
+  const pid = entry.pid
+  const portLive = await portAccepts(entry.port)
+  const identity = portLive ? true : entryProcessMatches(entry)
+  if (identity === false) {
+    // The pid was recycled: never signal an unrelated process, but the
+    // record is stale and keeps blocking a fresh start.
+    await removeRegistryEntry(key, pid)
+    return
+  }
+  if (identity === undefined) {
+    // No way to tell a wedged editor from a recycled pid: leave both alone.
+    return
+  }
+  // The entry names this project's editor (live port or verified process).
+  if (!signalPid(pid, "SIGTERM")) {
+    // Delivery failed: already gone, or not ours to signal.
+    if (!isPidAlive(pid)) {
+      await removeRegistryEntry(key, pid)
+    }
+    return
+  }
+  if (!(await waitForPidExit(pid, timings.graceMs, timings.pollIntervalMs))) {
+    signalPid(pid, "SIGKILL")
+    await waitForPidExit(pid, timings.killWaitMs, timings.pollIntervalMs)
+  }
+  if (!isPidAlive(pid)) {
+    // Only a stopped editor may lose its record: a process that survived
+    // SIGKILL keeps its entry, so the next start waits for it instead of
+    // running a duplicate.
+    await removeRegistryEntry(key, pid)
+  }
+}
+
+/**
+ * Stop every headless editor process of the project that is still running.
+ * The command line proves the process is the project's editor, so a pid the
+ * registry no longer names (or one whose record was overwritten) is stopped
+ * too instead of surviving as an orphan. Best effort: a signal that cannot be
+ * delivered leaves the process alone.
+ */
+async function stopStrayEditors(key: string, timings: StopTimings): Promise<void> {
+  for (const pid of findProjectEditors(key) || []) {
+    if (!isPidAlive(pid)) {
+      continue
+    }
+    if (await stopPid(pid, timings)) {
+      await removeRegistryEntry(key, pid)
+    }
+  }
+}
+
 export async function stopEditor(directory: string, options: StopEditorOptions = {}): Promise<void> {
-  const graceMs = options.graceMs ?? DEFAULT_STOP_GRACE_MS
-  const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_STOP_POLL_INTERVAL_MS
+  const timings = stopTimings(options)
   try {
     const key = projectKey(directory)
-    const entry = lookupEntry(key)
-    if (!entry || !isPidAlive(entry.pid)) {
-      // Nothing to stop: missing entry or a dead editor (the next start
-      // overwrites it), and a dead pid says nothing about the port's owner.
-      return
-    }
-    const pid = entry.pid
-    const portLive = await portAccepts(entry.port)
-    const identity = portLive ? true : entryProcessMatches(entry)
-    if (identity === false) {
-      // The pid was recycled: never signal an unrelated process, but the
-      // record is stale and keeps blocking a fresh start.
-      await removeRegistryEntry(key, pid)
-      return
-    }
-    if (identity === undefined) {
-      // No way to tell a wedged editor from a recycled pid: leave both alone.
-      return
-    }
-    // The entry names this project's editor (live port or verified process).
-    if (!signalPid(pid, "SIGTERM")) {
-      // Delivery failed: already gone, or not ours to signal.
-      if (!isPidAlive(pid)) {
-        await removeRegistryEntry(key, pid)
-      }
-      return
-    }
-    if (!(await waitForPidExit(pid, graceMs, pollIntervalMs))) {
-      signalPid(pid, "SIGKILL")
-      // A process stuck in the kernel (uninterruptible sleep) survives even
-      // SIGKILL; it must not hold the unload for another full grace period.
-      await waitForPidExit(pid, killWaitMs, pollIntervalMs)
-    }
-    if (!isPidAlive(pid)) {
-      // Only a stopped editor may lose its record: a process that survived
-      // SIGKILL keeps its entry, so the next start waits for it instead of
-      // running a duplicate.
-      await removeRegistryEntry(key, pid)
-    }
+    await stopRegistryEditor(key, timings)
+    await stopStrayEditors(key, timings)
   } catch {
     // Cleanup must never throw into the plugin runtime.
   }
@@ -1078,7 +1200,10 @@ export async function stopEditor(directory: string, options: StopEditorOptions =
  * stopped only when the last live claim is released.
  */
 export interface EditorLease {
-  /** Drop this claim; stops the editor when it was the last live user. Idempotent. */
+  /**
+   * Drop this claim; when it was the last live user the editor is stopped
+   * after the stop delay (immediately with a zero delay). Idempotent.
+   */
   release(): Promise<void>
 }
 
@@ -1094,7 +1219,10 @@ export function leaseDir(key: string): string {
  * Returns undefined when the lease directory or a lease file cannot be read:
  * an unreadable claim may belong to a live instance, so it is not proof that
  * nobody uses the editor. A missing directory, or a file released between the
- * listing and the read, is no claim. A pid recycled by an unrelated process is
+ * listing and the read, is no claim. Claims written by this process are live
+ * only while their path is still in LIVE_LEASES: all plugin instances share
+ * the server pid, so the pid alone cannot distinguish a live claim from a
+ * leftover file. A foreign pid recycled by an unrelated process is
  * indistinguishable from a live instance - the same heuristic the rest of the
  * lifecycle uses - so it may keep an editor alive, never kill one.
  */
@@ -1123,13 +1251,19 @@ function liveLeaseCount(dir: string): number | undefined {
       return undefined
     }
     if (isPidAlive(pid)) {
-      live += 1
-    } else {
-      try {
-        rmSync(path, { force: true })
-      } catch {
-        // A stale claim that cannot be removed keeps the editor alive at worst.
+      // Every plugin instance shares the OpenCode server pid, so for our own
+      // process only a claim still held here counts: a leftover file of an
+      // instance that is gone must not keep the editor alive forever.
+      const alive = pid === process.pid ? LIVE_LEASES.has(path) : true
+      if (alive) {
+        live += 1
+        continue
       }
+    }
+    try {
+      rmSync(path, { force: true })
+    } catch {
+      // A stale claim that cannot be removed keeps the editor alive at worst.
     }
   }
   return live
@@ -1151,7 +1285,9 @@ function liveLeaseCount(dir: string): number | undefined {
 export async function acquireEditorLease(
   directory: string,
   startupTimeoutMs: number = DEFAULT_STARTUP_TIMEOUT_MS,
+  options: { stopDelayMs?: number } = {},
 ): Promise<EditorLease> {
+  const stopDelayMs = options.stopDelayMs ?? DEFAULT_STOP_DELAY_MS
   const key = projectKey(directory)
   const dir = leaseDir(key)
   const path = join(dir, `${process.pid}-${randomUUID()}${LEASE_SUFFIX}`)
@@ -1161,6 +1297,7 @@ export async function acquireEditorLease(
   try {
     mkdirSync(dir, { recursive: true })
     writeFileSync(path, `${process.pid}\n`)
+    LIVE_LEASES.add(path)
   } catch (error) {
     // A claim that cannot be written must not degrade into unprotected use.
     try {
@@ -1174,6 +1311,8 @@ export async function acquireEditorLease(
   } finally {
     lock.release()
   }
+  // A fresh claim supersedes any stop still pending from an earlier release.
+  clearPendingStop(key)
   let released = false
   return {
     release: async () => {
@@ -1184,35 +1323,82 @@ export async function acquireEditorLease(
       try {
         rmSync(path, { force: true })
       } catch {
-        // The lease scan below treats an unremovable own claim as live: the
-        // editor stays up, which is safe.
+        // An unremovable own claim still reads as live: the editor stays up,
+        // which is safe.
+        return
+      }
+      LIVE_LEASES.delete(path)
+      if (stopDelayMs > 0) {
+        scheduleStopWhenUnused(directory, stopDelayMs, 0)
+        return
       }
       await stopWhenUnused(directory)
     },
   }
 }
 
+/** Cancel a scheduled stop of one project's editor, if any. */
+function clearPendingStop(key: string): void {
+  const timer = PENDING_STOPS.get(key)
+  if (timer === undefined) {
+    return
+  }
+  clearTimeout(timer)
+  PENDING_STOPS.delete(key)
+}
+
+/**
+ * Keep the editor alive for a grace period and stop it only when no claim
+ * arrived since. The timer is unref'd: a pending stop never delays the
+ * runtime's shutdown (an editor left after that is reused or stopped later).
+ */
+function scheduleStopWhenUnused(directory: string, delayMs: number, retry: number): void {
+  const key = projectKey(directory)
+  if (PENDING_STOPS.has(key)) {
+    return
+  }
+  const timer = setTimeout(() => {
+    PENDING_STOPS.delete(key)
+    void stopWhenUnused(directory).then((outcome) => {
+      // A start or stop held the lock for longer than the release wait: try
+      // again later instead of silently leaving the editor up forever.
+      if (outcome === "lock-busy" && retry < MAX_STOP_LOCK_RETRIES) {
+        scheduleStopWhenUnused(directory, STOP_LOCK_RETRY_MS, retry + 1)
+      }
+    })
+  }, delayMs)
+  ;(timer as { unref?: () => void }).unref?.()
+  PENDING_STOPS.set(key, timer)
+}
+
 /**
  * Stop the project's editor when no live claim is left. Serialised with starts
  * and other releases through the start lock: a new instance can only claim
  * while the lock is free, so it is either counted here or starts afterwards.
- * A held lock means somebody is starting or stopping right now: leave it.
+ * A held lock means somebody is starting or stopping right now: the caller
+ * may retry later.
  */
-async function stopWhenUnused(directory: string): Promise<void> {
+async function stopWhenUnused(
+  directory: string,
+): Promise<"stopped" | "in-use" | "unknown" | "lock-busy"> {
   const key = projectKey(directory)
   let lock: LockHandle
   try {
     lock = await acquireLock(key, DEFAULT_RELEASE_LOCK_WAIT_MS)
   } catch {
-    return
+    return "lock-busy"
   }
   try {
     const live = liveLeaseCount(leaseDir(key))
-    if (live === undefined || live > 0) {
+    if (live === undefined) {
       // Unknown is not unused: an unreadable claim may belong to a live user.
-      return
+      return "unknown"
+    }
+    if (live > 0) {
+      return "in-use"
     }
     await stopEditor(directory)
+    return "stopped"
   } finally {
     lock.release()
   }
