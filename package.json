@@ -21,7 +21,7 @@
     "node": ">=22.18"
   },
   "dependencies": {
-    "@opencode/plugin": "latest"
+    "@opencode/plugin": "^2.4.1"
   },
   "license": "Apache-2.0",
   "devDependencies": {
